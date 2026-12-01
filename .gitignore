@@ -1,8 +1,6 @@
 __pycache__/
 build/
 dist/
-*.spec
-!VideoAutoClick.spec
 config.json
 autoclick.log
 images/

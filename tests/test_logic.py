@@ -1,4 +1,7 @@
 """화면/Windows 없이 돌아가는 로직 테스트.  실행:  python -m unittest discover -s tests -v"""
+import http.server
+import json
+import os
 import sys
 import tempfile
 import threading
@@ -9,10 +12,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from vac import ai  # noqa: E402
 from vac.capture import imread_unicode, imwrite_unicode  # noqa: E402
 from vac.config import Config, Settings, Step  # noqa: E402
 from vac.detector import MotionDetector, TemplateMatcher  # noqa: E402
-from vac.engine import Engine, StepPlan  # noqa: E402
+from vac.engine import Engine, QuizPlan, StepPlan, build_quiz  # noqa: E402
 
 H, W = 90, 160
 STATIC = np.full((H, W, 3), 80, np.uint8)
@@ -361,6 +365,211 @@ class WindowGrabberTests(unittest.TestCase):
         plans = [StepPlan(0, (30, 40), None)]
         _, clicks, _ = drive(plans, moving_windows((0, 3)))
         self.assertEqual([(x, y) for _, x, y in clicks], [(30, 40)])
+
+
+QUIZ_RECT = (500, 500, 300, 200)
+_QR = np.random.default_rng(21)
+QUIZ_BASE = _QR.integers(0, 255, (200, 300, 3), dtype=np.uint8)
+QUIZ_TPL = _QR.integers(0, 255, (20, 30, 3), dtype=np.uint8)
+
+
+def quiz_frame(visible):
+    img = QUIZ_BASE.copy()
+    if visible:
+        img[10:30, 10:40] = QUIZ_TPL
+    return img
+
+
+class RectGrabber:
+    """영역(rect)별로 다른 화면을 돌려주는 가짜 캡처: 영상 영역 / 문제 영역"""
+
+    def __init__(self, clock, video_fn, quiz_visible_fn):
+        self.clock, self.video_fn, self.quiz_visible_fn = clock, video_fn, quiz_visible_fn
+
+    def grab_region(self, rect):
+        if tuple(rect) == QUIZ_RECT:
+            return quiz_frame(self.quiz_visible_fn(self.clock.t))
+        return self.video_fn(self.clock.t)
+
+
+POINTS = {"1": (11, 11), "2": (22, 22), "3": (33, 33), "4": (44, 44), "O": (55, 55), "submit": (99, 99)}
+
+
+class QuizEngineTests(unittest.TestCase):
+    def run_engine(self, plans, quiz_visible, solver, *, region=(0, 0, W, H), video=lambda t: STATIC,
+                   busy_until=0.0, limit=30.0, points=None):
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=1.0 if busy_until else 0, retry_seconds=0)
+        clock, clicks, sleeps, logs = Clock(), [], [], []
+        quiz = QuizPlan(QUIZ_TPL, QUIZ_RECT, points or POINTS, solver, submit_delay=1.0)
+        eng = Engine(region, plans, settings, RectGrabber(clock, video, quiz_visible),
+                     lambda x, y: clicks.append((round(clock.t, 1), x, y)),
+                     lambda: 0.0 if clock.t < busy_until else 99.0,   # 사용자가 busy_until초까지 입력 중
+                     logs.append, lambda s: None, clock, quiz=quiz, sleep=sleeps.append)
+        result = None
+        while result is None and clock.t <= limit:
+            result = eng.tick()
+            clock.t += settings.interval
+        return result, clicks, sleeps, logs
+
+    def test_solves_once_clicks_answer_then_submit_and_pauses_steps(self):
+        calls = []
+
+        def solver(frame):
+            calls.append(frame.shape)
+            return "3", "근거"
+        plans = [StepPlan(0, (1, 1), None)]
+        result, clicks, sleeps, _ = self.run_engine(plans, lambda t: 3 <= t < 5.5, solver)
+        self.assertEqual(len(calls), 1)                              # 한 문제당 한 번만 풂
+        self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(33, 33), (99, 99)])   # 정답 → 제출
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(result[0], "completed")
+        self.assertEqual((clicks[2][1], clicks[2][2]), (1, 1))
+        self.assertGreaterEqual(clicks[2][0], 5.5)                  # 문제 화면이 떠 있는 동안 단계 클릭은 보류
+
+    def test_ox_answer_uses_o_point(self):
+        result, clicks, _, _ = self.run_engine([], lambda t: t >= 1, lambda f: ("O", "참"), limit=5)
+        self.assertEqual([(x, y) for _, x, y in clicks][:1], [(55, 55)])
+
+    def test_quiz_only_mode_solves_each_new_question(self):
+        calls = []
+        visible = lambda t: 1 <= t < 4 or 8 <= t < 11   # 문제 2번 출제
+        result, clicks, _, _ = self.run_engine([], visible, lambda f: calls.append(1) or ("2", ""),
+                                               region=None, limit=15)
+        self.assertIsNone(result)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([(x, y) for _, x, y in clicks if (x, y) == (22, 22)].__len__(), 2)
+
+    def test_stops_with_error_after_two_ai_failures(self):
+        def solver(frame):
+            raise RuntimeError("API 오류 401")
+        result, clicks, _, logs = self.run_engine([], lambda t: t >= 1, solver, limit=10)
+        self.assertEqual(result[0], "error")
+        self.assertEqual(clicks, [])
+        self.assertEqual(sum("AI 풀이 실패" in m for m in logs), 2)
+
+    def test_stops_when_answer_has_no_click_point(self):
+        result, clicks, _, _ = self.run_engine([], lambda t: t >= 1, lambda f: ("5", ""), limit=10)
+        self.assertEqual(result[0], "error")
+        self.assertEqual(clicks, [])
+
+    def test_waits_for_user_idle_before_solving(self):
+        result, clicks, _, _ = self.run_engine([], lambda t: 2 <= t < 20, lambda f: ("1", ""),
+                                               busy_until=6, limit=12)
+        self.assertGreaterEqual(clicks[0][0], 6)
+
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    reply = (200, {})
+    seen = {}
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _Handler.seen = {"key": self.headers.get("x-api-key"), "model": body["model"],
+                         "has_image": body["messages"][0]["content"][0]["type"] == "image"}
+        code, payload = _Handler.reply
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+class AiTests(unittest.TestCase):
+    def test_normalize_answer(self):
+        allowed = ["1", "2", "3", "4", "O", "X"]
+        for raw, want in [("3", "3"), (" ③ ", "3"), ("4번", "4"), ("o", "O"), ("X", "X"), (2, "2")]:
+            self.assertEqual(ai.normalize_answer(raw, allowed), want)
+        with self.assertRaises(ValueError):
+            ai.normalize_answer("5", allowed)
+        with self.assertRaises(ValueError):
+            ai.normalize_answer("모르겠음", allowed)
+
+    def test_extract_json_from_code_fence(self):
+        self.assertEqual(ai.extract_json('설명 ```json\n{"answer": "2"}\n``` 끝')["answer"], "2")
+        with self.assertRaises(ValueError):
+            ai.extract_json("JSON 없음")
+
+    def test_solve_against_local_server(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        old = ai.API_URL
+        ai.API_URL = f"http://127.0.0.1:{server.server_port}/v1/messages"
+        try:
+            _Handler.reply = (200, {"content": [{"type": "text",
+                                                 "text": '```json\n{"reason": "계산함", "answer": "③"}\n```'}]})
+            answer = ai.solve(quiz_frame(True), "sk-test", "test-model", ["1", "2", "3", "4"])
+            self.assertEqual(answer, ("3", "계산함"))
+            self.assertEqual(_Handler.seen, {"key": "sk-test", "model": "test-model", "has_image": True})
+
+            _Handler.reply = (401, {"error": {"message": "invalid x-api-key"}})
+            with self.assertRaises(RuntimeError) as ctx:
+                ai.solve(quiz_frame(True), "bad", "m", ["1"])
+            self.assertIn("API 키", str(ctx.exception))
+        finally:
+            ai.API_URL = old
+            server.shutdown()
+            server.server_close()
+
+
+class QuizConfigTests(unittest.TestCase):
+    def test_roundtrip_and_bad_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            cfg = Config()
+            cfg.quiz.enabled = True
+            cfg.quiz.trigger_image = "quiz_trigger.png"
+            cfg.quiz.region = [10, 20, 300, 200]
+            cfg.quiz.points["3"] = [5, 6]
+            cfg.quiz.points["submit"] = [7, 8]
+            cfg.quiz.api_key = "sk-x"
+            cfg.save(path)
+            back = Config.load(path)
+            self.assertTrue(back.quiz.enabled)
+            self.assertEqual(back.quiz.region, [10, 20, 300, 200])
+            self.assertEqual((back.quiz.points["3"], back.quiz.points["submit"], back.quiz.points["1"]),
+                             ([5, 6], [7, 8], None))
+            self.assertEqual(back.quiz.api_key, "sk-x")
+
+            path.write_text(json.dumps({"quiz": {"enabled": "yes", "region": [1, 2], "points": {"1": [1], "2": "x"},
+                                                 "model": 5}}), encoding="utf-8")
+            bad = Config.load(path)
+            self.assertFalse(bad.quiz.enabled)
+            self.assertIsNone(bad.quiz.region)
+            self.assertTrue(all(v is None for v in bad.quiz.points.values()))
+            self.assertEqual(bad.quiz.model, "claude-sonnet-5-5")
+
+    def test_build_quiz_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp)
+            cfg = Config()
+            self.assertEqual(build_quiz(cfg, images), (None, ""))                 # 꺼짐
+            cfg.quiz.enabled = True
+            self.assertIn("이미지", build_quiz(cfg, images)[1])
+            imwrite_unicode(images / "quiz_trigger.png", QUIZ_TPL)
+            cfg.quiz.trigger_image = "quiz_trigger.png"
+            self.assertIn("영역", build_quiz(cfg, images)[1])
+            cfg.quiz.region = [0, 0, 20, 10]                                      # 이미지(30x20)보다 작음
+            self.assertIn("큽니다", build_quiz(cfg, images)[1])
+            cfg.quiz.region = [0, 0, 300, 200]
+            self.assertIn("좌표", build_quiz(cfg, images)[1])
+            cfg.quiz.points["2"] = [1, 1]
+            old = os.environ.pop("ANTHROPIC_API_KEY", None)
+            try:
+                self.assertIn("API 키", build_quiz(cfg, images)[1])
+                os.environ["ANTHROPIC_API_KEY"] = "sk-env"
+                plan, problem = build_quiz(cfg, images)
+                self.assertEqual(problem, "")
+                self.assertEqual(plan.points, {"2": (1, 1)})
+                self.assertEqual(plan.region, (0, 0, 300, 200))
+            finally:
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+                if old is not None:
+                    os.environ["ANTHROPIC_API_KEY"] = old
 
 
 if __name__ == "__main__":

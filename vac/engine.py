@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import time
 import traceback
 from dataclasses import dataclass
@@ -14,8 +15,9 @@ from typing import Callable
 
 import numpy as np
 
+from . import ai
 from .capture import imread_unicode
-from .config import Config
+from .config import QUIZ_KEYS, Config
 from .detector import MotionDetector, TemplateMatcher
 
 RunResult = tuple[str, str]  # ("completed" | "stopped" | "error", 메시지)
@@ -37,6 +39,39 @@ class StepPlan:
         return f"{self.index + 1}번"
 
 
+@dataclass
+class QuizPlan:
+    template: np.ndarray                        # 문제 화면이 떴다는 신호 이미지 (문제 영역 안에서 찾음)
+    region: tuple[int, int, int, int]           # 신호 탐색 + AI에 보낼 문제 영역
+    points: dict[str, tuple[int, int]]          # "1".."5", "O", "X", "submit" → 클릭 좌표
+    solver: Callable[[np.ndarray], tuple[str, str]]   # 영역 이미지 → (정답, 근거)
+    submit_delay: float = 1.0
+
+
+def build_quiz(config: Config, images_dir: Path) -> tuple[QuizPlan | None, str]:
+    """(계획, 안내문). 기능이 꺼져 있으면 (None, ""), 설정이 부족하면 (None, 안내문)."""
+    q = config.quiz
+    if not q.enabled:
+        return None, ""
+    template = imread_unicode(images_dir / q.trigger_image) if q.trigger_image else None
+    if template is None:
+        return None, "AI 문제 풀기: 문제 감지 이미지를 등록하세요."
+    if not q.region:
+        return None, "AI 문제 풀기: 문제 영역을 지정하세요."
+    if template.shape[0] >= q.region[3] or template.shape[1] >= q.region[2]:
+        return None, "AI 문제 풀기: 문제 감지 이미지가 문제 영역보다 큽니다. 영역을 넓히거나 이미지를 작게 다시 등록하세요."
+    points = {k: (v[0], v[1]) for k, v in q.points.items() if v}
+    allowed = [k for k in QUIZ_KEYS if k in points and k != "submit"]
+    if not allowed:
+        return None, "AI 문제 풀기: 보기(1~5 / O / X) 클릭 좌표를 하나 이상 지정하세요."
+    key = q.api_key.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key:
+        return None, "AI 문제 풀기: API 키를 입력하세요. (또는 환경변수 ANTHROPIC_API_KEY)"
+    model = q.model.strip() or ai.DEFAULT_MODEL
+    return QuizPlan(template, tuple(q.region), points,
+                    lambda frame: ai.solve(frame, key, model, allowed), q.submit_delay), ""
+
+
 def build_plans(config: Config, images_dir: Path, log: Callable[[str], None] = lambda m: None) -> list[StepPlan]:
     plans = []
     for i, step in enumerate(config.steps):
@@ -56,12 +91,15 @@ class Engine:
     RESUME_WINDOW = 3.0   # 이 시간 안에
     RESUME_HITS = 2       # 움직임이 이 횟수 이상 잡히면 '다시 움직임'
     MAX_RETRIES = 3
+    QUIZ_PAUSE_AFTER = 3.0   # 정답 클릭 후 이 시간 동안은 단계 진행을 멈춤(문제 팝업이 닫히길 기다림)
+    QUIZ_MAX_TRIES = 2       # AI 풀이 실패 시 재시도 횟수, 넘으면 중지
     MIN_CLICK_GAP = 2.0   # 이미지 단계에서 같은 이미지를 연속 클릭하지 않도록 하는 최소 간격(초)
 
     def __init__(self, region, plans, settings, grabber, clicker, idle_fn,
                  log: Callable[[str], None], status: Callable[[str], None],
-                 clock: Callable[[], float] = time.monotonic):
-        self.region = tuple(region)
+                 clock: Callable[[], float] = time.monotonic,
+                 quiz: QuizPlan | None = None, sleep: Callable[[float], None] = time.sleep):
+        self.region = tuple(region) if region else None
         self.plans = plans
         self.settings = settings
         self.grabber = grabber
@@ -81,10 +119,25 @@ class Engine:
         self.retries = 0
         self._last_note = 0.0
         self.last_click_time = -1e9
+        self.quiz = quiz
+        self.sleep = sleep
+        self.quiz_state = "idle"      # idle → done (문제 화면이 사라지면 idle로 복귀)
+        self.quiz_tries = 0
+        self.quiz_done_time = 0.0
+        self.quiz_pause = False
 
     # ---- 한 번의 감시 주기 -------------------------------------------------
     def tick(self) -> RunResult | None:
         now = self.clock()
+        if self.quiz is not None:
+            result = self._quiz_tick(now)
+            if result is not None:
+                return result
+            if self.quiz_pause:   # 문제 화면이 떠 있는 동안은 일반 단계를 잠시 멈춤
+                return None
+        if not self.plans:        # AI 문제 풀기만 쓰는 경우
+            self.status("문제 화면이 나타나길 기다리는 중...")
+            return None
         frame = self.grabber.grab_region(self.region)
         moved, ratio = self.detector.check(frame)
         if self.state is State.WAIT_FREEZE:
@@ -93,6 +146,46 @@ class Engine:
                 return self._image_step(now)
             return self._wait_freeze(now, moved, ratio)
         return self._wait_motion(now, moved)
+
+    def _quiz_tick(self, now: float) -> RunResult | None:
+        """문제 영역에 신호 이미지가 보이면 AI로 풀어 정답을 클릭합니다. 문제 화면 하나당 한 번만 풉니다."""
+        q = self.quiz
+        self.quiz_pause = False
+        frame = self.grabber.grab_region(q.region)
+        if self.matcher.find(frame, q.template) is None:
+            self.quiz_state, self.quiz_tries = "idle", 0
+            return None
+        if self.quiz_state == "done":
+            self.quiz_pause = (now - self.quiz_done_time) < self.QUIZ_PAUSE_AFTER
+            return None
+
+        self.quiz_pause = True
+        if self.idle_fn() < self.settings.idle_wait:
+            self.status("문제 화면 발견 · 사용자 입력 중이라 대기")
+            return None
+        self.status("문제 화면 발견 · AI가 푸는 중...")
+        frame = self.grabber.grab_region(q.region)   # 풀기 직전 화면을 다시 캡처
+        try:
+            answer, reason = q.solver(frame)
+        except Exception as exc:
+            self.quiz_tries += 1
+            self.log(f"AI 풀이 실패({self.quiz_tries}/{self.QUIZ_MAX_TRIES}): {exc}")
+            if self.quiz_tries >= self.QUIZ_MAX_TRIES:
+                return ("error", f"AI가 문제를 풀지 못해 중지했습니다. 직접 풀어 주세요. ({exc})")
+            return None
+        point = q.points.get(answer)
+        if point is None:
+            return ("error", f"AI 정답 '{answer}'의 클릭 좌표가 지정되어 있지 않아 중지했습니다.")
+        self.clicker(int(point[0]), int(point[1]))
+        self.log(f"AI 정답 {answer} → ({point[0]}, {point[1]}) 클릭 · 근거: {reason}")
+        submit = q.points.get("submit")
+        if submit:
+            self.sleep(q.submit_delay)
+            self.clicker(int(submit[0]), int(submit[1]))
+            self.log(f"제출 → ({submit[0]}, {submit[1]}) 클릭")
+        self.quiz_state = "done"
+        self.quiz_done_time = self.last_click_time = self.clock()
+        return None
 
     def _image_step(self, now: float) -> RunResult | None:
         """이미지 우선순위 스캔 (1 > 2 > 3).

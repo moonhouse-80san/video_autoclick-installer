@@ -9,6 +9,7 @@ from pathlib import Path
 
 APP_NAME = "VideoAutoClick"
 STEP_COUNT = 3
+QUIZ_KEYS = ["1", "2", "3", "4", "5", "O", "X", "submit"]  # 보기 번호 / OX / 제출 버튼
 
 
 def _app_dir() -> Path:
@@ -71,6 +72,28 @@ def _int_or_none(value):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _valid_region(reg) -> bool:
+    return (isinstance(reg, list) and len(reg) == 4 and all(_int_or_none(v) is not None for v in reg)
+            and reg[2] > 0 and reg[3] > 0)
+
+
+def _valid_point(pt) -> bool:
+    return isinstance(pt, list) and len(pt) == 2 and all(_int_or_none(v) is not None for v in pt)
+
+
+@dataclass
+class Quiz:
+    """문제 화면이 나타나면 AI(Claude)로 풀어 정답 위치를 클릭하는 기능.
+    region/points는 대상 창이 있으면 창 기준, 없으면 화면 기준 좌표입니다."""
+    enabled: bool = False
+    trigger_image: str = ""                 # 문제 화면이 떴다는 신호 이미지 (문제 영역 안에서 찾음)
+    region: list[int] | None = None         # 문제+보기가 보이는 영역 [left, top, width, height]
+    points: dict[str, list[int] | None] = field(default_factory=lambda: {k: None for k in QUIZ_KEYS})
+    model: str = "claude-sonnet-5-5"
+    api_key: str = ""                       # 비워 두면 환경변수 ANTHROPIC_API_KEY 사용
+    submit_delay: float = 1.0               # 정답 클릭 후 제출 클릭까지 대기(초)
+
+
 @dataclass
 class Config:
     region: list[int] | None = None  # [left, top, width, height] (target이 있으면 창 기준, 없으면 화면 픽셀)
@@ -78,6 +101,7 @@ class Config:
     steps: list[Step] = field(default_factory=lambda: [Step() for _ in range(STEP_COUNT)])
     settings: Settings = field(default_factory=Settings)
     left_collapsed: bool = False
+    quiz: Quiz = field(default_factory=Quiz)
 
     def save(self, path: Path) -> None:
         data = {
@@ -86,6 +110,7 @@ class Config:
             "steps": [asdict(s) for s in self.steps],
             "settings": asdict(self.settings),
             "left_collapsed": self.left_collapsed,
+            "quiz": asdict(self.quiz),
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -131,4 +156,20 @@ class Config:
 
         if isinstance(raw.get("left_collapsed"), bool):
             cfg.left_collapsed = raw["left_collapsed"]
+
+        qraw = raw.get("quiz")
+        if isinstance(qraw, dict):
+            q = cfg.quiz
+            q.enabled = _coerce(q.enabled, qraw.get("enabled"))
+            q.submit_delay = _coerce(q.submit_delay, qraw.get("submit_delay"))
+            for name in ("trigger_image", "model", "api_key"):
+                if isinstance(qraw.get(name), str):
+                    setattr(q, name, qraw[name])
+            if _valid_region(qraw.get("region")):
+                q.region = list(qraw["region"])
+            pts = qraw.get("points")
+            if isinstance(pts, dict):
+                for key in QUIZ_KEYS:
+                    if _valid_point(pts.get(key)):
+                        q.points[key] = list(pts[key])
         return cfg
