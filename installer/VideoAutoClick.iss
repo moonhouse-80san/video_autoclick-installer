@@ -6,7 +6,7 @@
 ; ============================================================
 
 #define MyAppName      "VideoAutoClick"
-#define MyAppVersion   "2.0"
+#define MyAppVersion   "3.0"
 #define MyAppExeName   "VideoAutoClick.exe"
 
 [Setup]

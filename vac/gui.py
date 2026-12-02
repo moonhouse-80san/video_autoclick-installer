@@ -23,7 +23,7 @@ from .engine import Engine, build_plans, build_quiz
 from .overlay import pick_point, select_region
 from .target import WindowTarget, is_pickable, point_to_client, rect_to_client
 
-APP_VERSION = "V 2.0"
+APP_VERSION = "V 3.0"
 CREATOR_NAME = "MoonHouse"
 CREATOR_URL = "https://moonhouse.co.kr/"
 APP_TITLE = f"동영상 정지 감지 오토클릭  {APP_VERSION} | 제작자:{CREATOR_NAME}"
@@ -70,7 +70,7 @@ class App:
 
         self.status_var = tk.StringVar(value="대기 중")
         self.region_text = tk.StringVar()
-        self.run_var_names = ("freeze", "interval", "motion", "idle", "retry", "threshold")
+        self.run_var_names = ("freeze", "interval", "motion", "idle", "retry", "stuck", "threshold")
         self.v = {name: tk.StringVar() for name in self.run_var_names}
         self.b_use_images = tk.BooleanVar()
         self.b_loop = tk.BooleanVar()
@@ -480,10 +480,11 @@ class App:
         box = self.settings_box
         rows = [
             ("정지 판단 시간(초)", "freeze", "이 시간 동안 변화가 없으면 정지"),
-            ("화면 확인 간격(초)", "interval", "기본 2초 (0.1~5초)"),
+            ("화면 확인 간격(초)", "interval", "기본 5초 (0.1~5초)"),
             ("움직임 기준(%)", "motion", "바뀐 화면 비율이 이 값 이상이면 움직임 (낮을수록 민감)"),
             ("사용자 입력 대기(초)", "idle", "내가 마우스/키보드를 쓰는 중이면 클릭 보류"),
             ("클릭 후 재시도(초)", "retry", "이 시간 안에 안 움직이면 재클릭 (0=끔, 최대 3회)"),
+            ("화면 정지 자동 중지(초)", "stuck", "영상 화면이 이 시간 동안 전혀 안 바뀌면 감시 중지 (0=끔)"),
             ("이미지 일치도(0~1)", "threshold", "이미지 인식 기준, 기본 0.85"),
         ]
         for r, (label, key, hint) in enumerate(rows):
@@ -531,6 +532,7 @@ class App:
         self.v["motion"].set(f"{s.motion_percent:g}")
         self.v["idle"].set(f"{s.idle_wait:g}")
         self.v["retry"].set(f"{s.retry_seconds:g}")
+        self.v["stuck"].set(f"{s.stuck_seconds:g}")
         self.v["threshold"].set(f"{s.threshold:g}")
         self.b_use_images.set(s.use_images)
         self.b_loop.set(s.loop)
@@ -559,6 +561,7 @@ class App:
             motion = self._num(self.v["motion"], "움직임 기준", 0.01, 50)
             idle = self._num(self.v["idle"], "사용자 입력 대기", 0, 60)
             retry = self._num(self.v["retry"], "클릭 후 재시도", 0, 3600)
+            stuck = self._num(self.v["stuck"], "화면 정지 자동 중지", 0, 86400)
             threshold = self._num(self.v["threshold"], "이미지 일치도", 0.5, 0.99)
             if 0 < retry < 3:
                 raise ValueError("클릭 후 재시도: 0(끔) 또는 3초 이상으로 입력하세요.")
@@ -569,6 +572,7 @@ class App:
         s = self.cfg.settings
         s.freeze_seconds, s.interval, s.motion_percent = freeze, interval, motion
         s.idle_wait, s.retry_seconds, s.threshold = idle, retry, threshold
+        s.stuck_seconds = stuck
         s.use_images, s.loop = self.b_use_images.get(), self.b_loop.get()
         s.restore_cursor, s.minimize_on_start = self.b_restore.get(), self.b_minimize.get()
         s.restore_window = self.b_restore_win.get()

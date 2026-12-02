@@ -45,16 +45,17 @@ class Step:
 
 @dataclass
 class Settings:
-    freeze_seconds: float = 5.0     # 이 시간 동안 변화가 없으면 '정지'
-    interval: float = 2.0           # 화면 비교 주기 (기본 2초)
-    motion_percent: float = 0.3     # 바뀐 픽셀 비율(%)이 이 값 이상이면 '움직임'
+    freeze_seconds: float = 10.0    # 이 시간 동안 변화가 없으면 '정지'
+    interval: float = 5.0           # 화면 비교 주기 (기본 5초)
+    motion_percent: float = 0.5     # 바뀐 픽셀 비율(%)이 이 값 이상이면 '움직임'
     idle_wait: float = 1.0          # 사용자가 마우스/키보드를 쓰는 중이면 클릭 보류
     retry_seconds: float = 15.0     # 클릭 후 이 시간 동안 안 움직이면 재시도 (0=끔)
+    stuck_seconds: float = 60.0     # 영상 화면이 이 시간(초) 동안 전혀 안 바뀌면 자동 중지 (0=끔)
     threshold: float = 0.85         # 이미지 일치도
     use_images: bool = True         # 이미지가 화면에 보일 때만 클릭
     loop: bool = False              # 마지막 단계 후 1번부터 반복
     restore_cursor: bool = True     # 클릭 후 마우스를 원래 위치로
-    minimize_on_start: bool = True  # 시작 시 창 최소화
+    minimize_on_start: bool = False # 시작 시 창 최소화
     restore_window: bool = True     # (대상 창 모드) 클릭 후 원래 앞에 있던 창으로 복귀
 
 
@@ -153,6 +154,9 @@ class Config:
             for key, value in saved.items():
                 if hasattr(cfg.settings, key):
                     setattr(cfg.settings, key, _coerce(getattr(cfg.settings, key), value))
+            old_minutes = saved.get("stuck_minutes")   # 이전 버전(분 단위) 설정 변환
+            if "stuck_seconds" not in saved and isinstance(old_minutes, (int, float)) and not isinstance(old_minutes, bool):
+                cfg.settings.stuck_seconds = float(old_minutes) * 60
 
         if isinstance(raw.get("left_collapsed"), bool):
             cfg.left_collapsed = raw["left_collapsed"]

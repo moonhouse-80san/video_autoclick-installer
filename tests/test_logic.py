@@ -109,7 +109,8 @@ class EngineTests(unittest.TestCase):
 
     def test_no_second_click_without_motion(self):
         plans = [StepPlan(0, (1, 1), None), StepPlan(1, (2, 2), None)]
-        result, clicks, _ = drive(plans, lambda t: STATIC, limit=60)
+        no_timeout = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, stuck_seconds=0)
+        result, clicks, _ = drive(plans, lambda t: STATIC, no_timeout, limit=60)
         self.assertIsNone(result)
         self.assertEqual(len(clicks), 1)
 
@@ -262,7 +263,7 @@ class ConfigTests(unittest.TestCase):
             p.write_text('{"region":[1,2],"steps":"x","settings":{"freeze_seconds":"abc","loop":true}}', encoding="utf-8")
             cfg = Config.load(p)
             self.assertIsNone(cfg.region)
-            self.assertEqual(cfg.settings.freeze_seconds, 5.0)
+            self.assertEqual(cfg.settings.freeze_seconds, 10.0)   # 값이 깨지면 기본값(10초)
             self.assertTrue(cfg.settings.loop)
 
 
@@ -570,6 +571,66 @@ class QuizConfigTests(unittest.TestCase):
                 os.environ.pop("ANTHROPIC_API_KEY", None)
                 if old is not None:
                     os.environ["ANTHROPIC_API_KEY"] = old
+
+
+class StuckTimeoutTests(unittest.TestCase):
+    def run_until(self, frame_fn, stuck_seconds, limit):
+        tpl = np.random.default_rng(7).integers(0, 255, (20, 30, 3), dtype=np.uint8)
+        plans = [StepPlan(0, None, tpl)]          # 이미지가 안 나타나는 상황(영상은 정지)
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, stuck_seconds=stuck_seconds)
+        clock = Clock()
+        eng = Engine((0, 0, W, H), plans, settings, FakeGrabber(clock, frame_fn),
+                     lambda x, y: None, lambda: 99.0, lambda m: None, lambda s: None, clock)
+        result = None
+        while result is None and clock.t <= limit:
+            result = eng.tick()
+            clock.t += 0.5
+        return result, clock.t - 0.5
+
+    def test_stops_after_one_minute_without_motion(self):
+        result, at = self.run_until(lambda t: STATIC, 60, 200)
+        self.assertEqual(result[0], "timeout")
+        self.assertIn("60초", result[1])
+        self.assertTrue(60 <= at < 61)
+
+    def test_motion_resets_the_timer(self):
+        result, at = self.run_until(moving_windows((0, 1), (50, 51)), 60, 300)
+        self.assertEqual(result[0], "timeout")
+        self.assertTrue(110 <= at < 112)           # 마지막 움직임(≈50초) + 60초
+
+    def test_old_minutes_setting_is_converted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"settings": {"stuck_minutes": 2}}), encoding="utf-8")
+            self.assertEqual(Config.load(path).settings.stuck_seconds, 120.0)
+            path.write_text(json.dumps({"settings": {"stuck_minutes": 2, "stuck_seconds": 30}}), encoding="utf-8")
+            self.assertEqual(Config.load(path).settings.stuck_seconds, 30.0)
+
+    def test_zero_disables(self):
+        result, _ = self.run_until(lambda t: STATIC, 0, 300)
+        self.assertIsNone(result)
+
+    def test_continuous_motion_never_times_out(self):
+        result, _ = self.run_until(lambda t: noise(t), 60, 300)
+        self.assertIsNone(result)
+
+
+class DefaultsTests(unittest.TestCase):
+    def test_default_settings(self):
+        s = Settings()
+        self.assertEqual((s.freeze_seconds, s.interval, s.motion_percent, s.idle_wait, s.retry_seconds, s.threshold),
+                         (10.0, 5.0, 0.5, 1.0, 15.0, 0.85))
+        self.assertEqual(s.stuck_seconds, 60.0)
+        self.assertEqual((s.use_images, s.loop, s.restore_cursor, s.minimize_on_start, s.restore_window),
+                         (True, False, True, False, True))
+
+    def test_long_interval_still_detects_resumed_motion(self):
+        plans = [StepPlan(0, (1, 1), None), StepPlan(1, (2, 2), None)]
+        settings = Settings(interval=5.0, idle_wait=0, retry_seconds=0, stuck_seconds=0)   # 정지 10초 등 기본값
+        frames = lambda t: noise(t) if 30 <= t < 60 else STATIC
+        result, clicks, _ = drive(plans, frames, settings, limit=200)
+        self.assertEqual(result[0], "completed")
+        self.assertEqual([(x, y) for _, x, y in clicks], [(1, 1), (2, 2)])
 
 
 if __name__ == "__main__":

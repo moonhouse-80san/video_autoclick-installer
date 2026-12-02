@@ -125,6 +125,7 @@ class Engine:
         self.quiz_tries = 0
         self.quiz_done_time = 0.0
         self.quiz_pause = False
+        self.last_motion: float | None = None   # 영상 영역에서 마지막으로 움직임(또는 문제 풀이)이 있던 시각
 
     # ---- 한 번의 감시 주기 -------------------------------------------------
     def tick(self) -> RunResult | None:
@@ -134,12 +135,19 @@ class Engine:
             if result is not None:
                 return result
             if self.quiz_pause:   # 문제 화면이 떠 있는 동안은 일반 단계를 잠시 멈춤
+                self.last_motion = now   # 문제 풀이 중에는 '진행 중'으로 간주
                 return None
         if not self.plans:        # AI 문제 풀기만 쓰는 경우
             self.status("문제 화면이 나타나길 기다리는 중...")
             return None
         frame = self.grabber.grab_region(self.region)
         moved, ratio = self.detector.check(frame)
+        if self.last_motion is None or moved:
+            self.last_motion = now
+        elif self.settings.stuck_seconds > 0 and now - self.last_motion >= self.settings.stuck_seconds:
+            msg = f"화면이 {self.settings.stuck_seconds:g}초 동안 넘어가지 않아 감시를 중지했습니다."
+            self.log(msg)
+            return ("timeout", msg)
         if self.state is State.WAIT_FREEZE:
             # 이미지 단계가 하나라도 있으면 항상 우선순위 스캔 먼저 수행
             if any(p.template is not None for p in self.plans):
@@ -266,7 +274,8 @@ class Engine:
         s = self.settings
         if moved:
             self.hits.append(now)
-        while self.hits and now - self.hits[0] > self.RESUME_WINDOW:
+        window = max(self.RESUME_WINDOW, s.interval * (self.RESUME_HITS + 0.5))   # 확인 간격이 길어도 2회 감지가 가능하도록
+        while self.hits and now - self.hits[0] > window:
             self.hits.popleft()
 
         if len(self.hits) >= self.RESUME_HITS:
