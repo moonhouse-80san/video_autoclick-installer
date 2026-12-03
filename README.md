@@ -2,11 +2,14 @@
 
 인터넷 강의·법정의무교육·연수 등에서 **동영상 재생이 멈추면 자동으로 다음 버튼을 눌러주는** Windows용 오토클릭 프로그램입니다.
 
+현재 버전: **V3.0** (2026-12-02)
+
 <img width="1024" height="596" alt="VideoAutoClick 메인 화면" src="https://github.com/user-attachments/assets/45314bef-d37e-4977-a7bb-bfcb49ca7465" />
 
 ## 📥 다운로드 및 설치 방법
-1. [VideoAutoClick-Setup-2.0.exe 다운로드](https://github.com/moonhouse-80san/free/blob/master/VideoAutoClick-Setup-2.0.exe) (약 75MB)
-2. 내려받은 `VideoAutoClick-Setup-2.0.exe`를 실행해 설치한 뒤 **VideoAutoClick**을 실행합니다.
+1. [VideoAutoClick-Setup-3.0.exe 다운로드](https://github.com/moonhouse-80san/free/blob/master/VideoAutoClick-Setup-3.0.exe) (약 75.5MB)
+   - 릴리스 페이지에서도 받을 수 있습니다: [V3.0 릴리스](https://github.com/moonhouse-80san/video_autoclick-installer/releases/tag/V3.0)
+2. 내려받은 `VideoAutoClick-Setup-3.0.exe`를 실행해 설치한 뒤 **VideoAutoClick**을 실행합니다.
 3. 프로그램이 실행되면 아래 순서로 설정합니다.
    - **대상창**: `창지정`을 클릭해 동영상이 재생되는 브라우저를 선택합니다.
    - **감지 영역**: 동영상 강의 영역을 `영역 드래그`로 지정합니다.
@@ -16,11 +19,24 @@
 ## ✨ 주요 특징
 - **정지 감지 실행**: 정해진 시간마다 누르는 방식이 아니라 동영상 움직임이 멈출 때만 동작해 시간 낭비와 오동작을 줄입니다.
 - **이미지 기반 클릭**: 클릭할 버튼 위치를 이미지로 지정(작은 영역 캡처 권장)해 오작동을 방지합니다. (좌표 추적도 지원)
+- **AI 문제 풀기**: 영상 중간에 나오는 문제(객관식 최대 5지선다·OX)를 AI(Claude)가 읽고 정답 위치를 클릭합니다.
+- **화면 정지 자동 중지**: 영상이 설정 시간(기본 60초) 동안 전혀 움직이지 않으면 감시를 스스로 멈추고 알림음을 냅니다.
 - **다단계·순서 변경**: 여러 단계를 추가하고 마우스 드래그로 순서를 바꿀 수 있습니다.
 - **접기 모드**: `접기`를 누르면 최소한의 정보만 띄워 둘 수 있습니다.
 
 <img width="278" height="276" alt="VideoAutoClick 접기 화면" src="https://github.com/user-attachments/assets/ecae6f8f-e90f-4778-a553-85ce80e353eb" />
 
+## 🆕 V3.0 변경 사항
+V2.0 이후 달라진 점입니다.
+- **AI 문제 풀기** 추가 (객관식 최대 5지선다 / OX): 문제 영역을 AI(Claude)로 풀어 정답 좌표를 클릭하고, 설정 화면에 `[AI 테스트]` 버튼을 넣었습니다.
+- **화면 정지 자동 중지(초)** 추가: 영상 화면이 설정 시간(기본 60초, 0=끔) 동안 안 바뀌면 감시를 자동으로 중지합니다.
+- **기본 설정값 변경**: 정지 판단 10초 / 확인 간격 5초 / 움직임 기준 0.5% / 시작 시 창 최소화 해제.
+- 확인 간격이 길어도 "화면이 다시 움직임" 판정이 되도록 수정했습니다.
+- `.gitignore` 추가: `config.json`에 API 키가 저장되므로 GitHub에 올라가지 않게 했습니다.
+
+자세한 수정 내역은 [`수정내용.txt`](수정내용.txt), 사용법은 [`사용설명서.txt`](사용설명서.txt)를 보세요.
+
 ## ⚠️ 참고 및 주의사항
 - 동영상 화면 위에 다른 창이 덮여 있어도 동작하지만, **동영상 화면의 일부분은 보이도록** 두어야 합니다.
+- AI 문제 풀기는 문제 한 개마다 API 호출 비용과 몇 초의 시간이 듭니다. 발급받은 API 키는 `config.json`에 저장되니 이 파일을 다른 사람에게 보내거나 GitHub에 올리지 마세요.
 - 자세한 안내: [문하우스 안내 페이지](https://moonhouse.co.kr/utils/623259)
