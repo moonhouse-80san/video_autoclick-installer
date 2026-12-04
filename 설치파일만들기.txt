@@ -9,14 +9,14 @@
   2. 저장소 상단 [Actions] 탭 → "Build Windows exe + Installer" → [Run workflow]
   3. 완료 후 Artifacts에서 받을 수 있는 파일:
        - VideoAutoClick-win11   : 그냥 압축 푼 exe (기존과 동일)
-       - VideoAutoClick-Setup   : 정식 설치 파일 VideoAutoClick-Setup-3.0.exe
+       - VideoAutoClick-Setup   : 정식 설치 파일 VideoAutoClick-Setup-2.0.exe
   → 이 workflow는 exe 빌드 + Inno Setup 컴파일까지 자동으로 해 줍니다.
 
 [방법 2] 내 Windows PC에서 만들기
   1. build_exe.bat 실행 → dist\VideoAutoClick.exe 생성
   2. https://jrsoftware.org/isdl.php 에서 Inno Setup 6 설치
   3. installer\VideoAutoClick.iss 를 더블클릭(또는 컴파일) →
-     installer_output\VideoAutoClick-Setup-3.0.exe 생성
+     installer_output\VideoAutoClick-Setup-2.0.exe 생성
 
 설치 파일 특징
   - 설치 위치: C:\Program Files\VideoAutoClick

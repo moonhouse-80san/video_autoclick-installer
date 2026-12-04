@@ -75,3 +75,19 @@ class TemplateMatcher:
         if max_val < self.threshold:
             return None
         return Match(max_loc[0] + tw // 2, max_loc[1] + th // 2, float(max_val))
+
+
+def frame_signature(frame: np.ndarray, width: int = 320) -> np.ndarray:
+    """화면이 같은지 비교하기 위한 축소 흑백 이미지."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    h, w = gray.shape[:2]
+    if w > width:
+        gray = cv2.resize(gray, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
+    return cv2.GaussianBlur(gray, (3, 3), 0)
+
+
+def signature_diff(a: np.ndarray, b: np.ndarray, pixel_threshold: int = 16) -> float:
+    """두 서명에서 크게 달라진 픽셀 비율(0~1). 크기가 다르면 1.0."""
+    if a.shape != b.shape:
+        return 1.0
+    return float(np.count_nonzero(cv2.absdiff(a, b) > pixel_threshold)) / a.size

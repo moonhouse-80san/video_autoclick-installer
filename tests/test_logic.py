@@ -369,42 +369,42 @@ class WindowGrabberTests(unittest.TestCase):
 
 
 QUIZ_RECT = (500, 500, 300, 200)
-_QR = np.random.default_rng(21)
-QUIZ_BASE = _QR.integers(0, 255, (200, 300, 3), dtype=np.uint8)
-QUIZ_TPL = _QR.integers(0, 255, (20, 30, 3), dtype=np.uint8)
+NEXT_TPL = np.random.default_rng(31).integers(0, 255, (20, 30, 3), dtype=np.uint8)
+POINTS = {"1": (11, 11), "2": (22, 22), "3": (33, 33), "4": (44, 44), "O": (55, 55), "submit": (99, 99)}
 
 
-def quiz_frame(visible):
-    img = QUIZ_BASE.copy()
-    if visible:
-        img[10:30, 10:40] = QUIZ_TPL
+def screen(seed, with_next=True):
+    """문제 영역 화면: seed마다 다른(=문제마다 다른) 내용 + 고정 위치의 '다음' 버튼"""
+    img = np.random.default_rng(seed).integers(0, 255, (200, 300, 3), dtype=np.uint8)
+    if with_next:
+        img[150:170, 200:230] = NEXT_TPL           # 버튼 중심은 영역 기준 (215, 160)
     return img
+
+
+def quiz_frame(visible=True):
+    return screen(1)
 
 
 class RectGrabber:
     """영역(rect)별로 다른 화면을 돌려주는 가짜 캡처: 영상 영역 / 문제 영역"""
 
-    def __init__(self, clock, video_fn, quiz_visible_fn):
-        self.clock, self.video_fn, self.quiz_visible_fn = clock, video_fn, quiz_visible_fn
+    def __init__(self, clock, video_fn, quiz_fn):
+        self.clock, self.video_fn, self.quiz_fn = clock, video_fn, quiz_fn
 
     def grab_region(self, rect):
-        if tuple(rect) == QUIZ_RECT:
-            return quiz_frame(self.quiz_visible_fn(self.clock.t))
-        return self.video_fn(self.clock.t)
-
-
-POINTS = {"1": (11, 11), "2": (22, 22), "3": (33, 33), "4": (44, 44), "O": (55, 55), "submit": (99, 99)}
+        return self.quiz_fn(self.clock.t) if tuple(rect) == QUIZ_RECT else self.video_fn(self.clock.t)
 
 
 class QuizEngineTests(unittest.TestCase):
-    def run_engine(self, plans, quiz_visible, solver, *, region=(0, 0, W, H), video=lambda t: STATIC,
-                   busy_until=0.0, limit=30.0, points=None):
-        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=1.0 if busy_until else 0, retry_seconds=0)
+    def run_engine(self, plans, quiz_fn, solver, *, region=(0, 0, W, H), video=lambda t: STATIC,
+                   busy_until=0.0, limit=30.0, points=None, next_template=NEXT_TPL):
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=1.0 if busy_until else 0,
+                            retry_seconds=0, stuck_seconds=0)
         clock, clicks, sleeps, logs = Clock(), [], [], []
-        quiz = QuizPlan(QUIZ_TPL, QUIZ_RECT, points or POINTS, solver, submit_delay=1.0)
-        eng = Engine(region, plans, settings, RectGrabber(clock, video, quiz_visible),
+        quiz = QuizPlan(QUIZ_RECT, points or POINTS, solver, next_template, submit_delay=1.0, next_wait=10.0)
+        eng = Engine(region, plans, settings, RectGrabber(clock, video, quiz_fn),
                      lambda x, y: clicks.append((round(clock.t, 1), x, y)),
-                     lambda: 0.0 if clock.t < busy_until else 99.0,   # 사용자가 busy_until초까지 입력 중
+                     lambda: 0.0 if clock.t < busy_until else 99.0,      # 사용자가 busy_until초까지 입력 중
                      logs.append, lambda s: None, clock, quiz=quiz, sleep=sleeps.append)
         result = None
         while result is None and clock.t <= limit:
@@ -412,52 +412,87 @@ class QuizEngineTests(unittest.TestCase):
             clock.t += settings.interval
         return result, clicks, sleeps, logs
 
-    def test_solves_once_clicks_answer_then_submit_and_pauses_steps(self):
-        calls = []
+    # 3초까지는 영상이 재생(화면이 계속 바뀜) → 3~20초 문제 A → 20초부터 다른 문제 B
+    @staticmethod
+    def two_questions(t):
+        if t < 3:
+            return noise(t)
+        return screen(1) if t < 20 else screen(2)
 
-        def solver(frame):
-            calls.append(frame.shape)
-            return "3", "근거"
+    def test_solves_each_new_screen_once_and_clicks_next_image(self):
+        calls = []
+        result, clicks, sleeps, _ = self.run_engine([], self.two_questions,
+                                                    lambda f: calls.append(1) or ("3", "근거"), limit=30)
+        self.assertEqual(len(calls), 2)                                   # 문제 A, B 각각 한 번씩만
+        self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(33, 33), (500 + 215, 500 + 160)])  # 정답 → 다음 버튼
+        self.assertEqual(clicks[0][0], 4.0)                               # 화면이 1초 이상 멈춘 뒤 질문
+        self.assertEqual(sleeps[0], 1.0)
+
+    def test_non_quiz_screen_is_not_clicked_and_not_asked_twice(self):
+        calls = []
+        result, clicks, _, logs = self.run_engine([], lambda t: screen(5) if t >= 3 else noise(t),
+                                                  lambda f: calls.append(1) or ("none", "강의 슬라이드"))
+        self.assertEqual((len(calls), clicks), (1, []))
+        self.assertTrue(any("문제 화면이 아님" in m for m in logs))
+
+    def test_moving_video_never_asks_ai(self):
+        calls = []
+        self.run_engine([], lambda t: noise(t), lambda f: calls.append(1) or ("1", ""), limit=20)
+        self.assertEqual(calls, [])
+
+    def test_steps_wait_until_the_screen_moves_on_after_answering(self):
         plans = [StepPlan(0, (1, 1), None)]
-        result, clicks, sleeps, _ = self.run_engine(plans, lambda t: 3 <= t < 5.5, solver)
-        self.assertEqual(len(calls), 1)                              # 한 문제당 한 번만 풂
-        self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(33, 33), (99, 99)])   # 정답 → 제출
-        self.assertEqual(sleeps, [1.0])
+        # 문제 A(3초~) 풀이 후, 10초에 영상이 다시 재생되면 일반 단계 재개
+        quiz_fn = lambda t: noise(t) if (t < 3 or t >= 10) else screen(1)
+        result, clicks, _, _ = self.run_engine(plans, quiz_fn, lambda f: ("2", ""))
+        step_clicks = [c for c in clicks if (c[1], c[2]) == (1, 1)]
         self.assertEqual(result[0], "completed")
-        self.assertEqual((clicks[2][1], clicks[2][2]), (1, 1))
-        self.assertGreaterEqual(clicks[2][0], 5.5)                  # 문제 화면이 떠 있는 동안 단계 클릭은 보류
+        self.assertGreaterEqual(step_clicks[0][0], 10)                    # 문제 화면이 떠 있는 동안은 보류
 
-    def test_ox_answer_uses_o_point(self):
-        result, clicks, _, _ = self.run_engine([], lambda t: t >= 1, lambda f: ("O", "참"), limit=5)
-        self.assertEqual([(x, y) for _, x, y in clicks][:1], [(55, 55)])
+    def test_falls_back_to_submit_point_when_next_image_not_found(self):
+        result, clicks, sleeps, logs = self.run_engine(
+            [], lambda t: screen(1, with_next=False) if t >= 3 else noise(t), lambda f: ("1", ""), limit=12)
+        self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(11, 11), (99, 99)])
+        self.assertTrue(any("찾지 못했습니다" in m for m in logs))
+        self.assertEqual(len(sleeps), 1 + int(10 / Engine.QUIZ_NEXT_POLL))
 
-    def test_quiz_only_mode_solves_each_new_question(self):
-        calls = []
-        visible = lambda t: 1 <= t < 4 or 8 <= t < 11   # 문제 2번 출제
-        result, clicks, _, _ = self.run_engine([], visible, lambda f: calls.append(1) or ("2", ""),
-                                               region=None, limit=15)
+    def test_submit_point_only(self):
+        result, clicks, sleeps, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t),
+                                                    lambda f: ("4", ""), next_template=None, limit=8)
+        self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(44, 44), (99, 99)])
+        self.assertEqual(sleeps, [1.0])
+
+    def test_ox_answer_and_quiz_only_mode(self):
+        result, clicks, _, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t),
+                                               lambda f: ("O", "참"), region=None, limit=8)
         self.assertIsNone(result)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual([(x, y) for _, x, y in clicks if (x, y) == (22, 22)].__len__(), 2)
+        self.assertEqual((clicks[0][1], clicks[0][2]), (55, 55))
 
     def test_stops_with_error_after_two_ai_failures(self):
         def solver(frame):
             raise RuntimeError("API 오류 401")
-        result, clicks, _, logs = self.run_engine([], lambda t: t >= 1, solver, limit=10)
+        result, clicks, _, logs = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t), solver, limit=12)
         self.assertEqual(result[0], "error")
         self.assertEqual(clicks, [])
         self.assertEqual(sum("AI 풀이 실패" in m for m in logs), 2)
 
     def test_stops_when_answer_has_no_click_point(self):
-        result, clicks, _, _ = self.run_engine([], lambda t: t >= 1, lambda f: ("5", ""), limit=10)
+        result, clicks, _, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t),
+                                               lambda f: ("5", ""), limit=12)
         self.assertEqual(result[0], "error")
         self.assertEqual(clicks, [])
 
-    def test_waits_for_user_idle_before_solving(self):
-        result, clicks, _, _ = self.run_engine([], lambda t: 2 <= t < 20, lambda f: ("1", ""),
-                                               busy_until=6, limit=12)
+    def test_waits_for_user_idle_before_asking(self):
+        result, clicks, _, _ = self.run_engine([], lambda t: screen(1) if t >= 2 else noise(t),
+                                               lambda f: ("1", ""), busy_until=6, limit=12)
         self.assertGreaterEqual(clicks[0][0], 6)
 
+    def test_ai_calls_are_rate_limited(self):
+        calls = []
+        # 3초마다 다른 정지 화면 → 매번 새 화면이지만 분당 호출 상한(6회)을 넘지 않음
+        self.run_engine([], lambda t: screen(100 + int(t // 3), with_next=False),
+                        lambda f: calls.append(1) or ("none", ""), limit=40)
+        self.assertEqual(len(calls), Engine.QUIZ_MAX_CALLS_PER_MIN)
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -485,6 +520,8 @@ class AiTests(unittest.TestCase):
         allowed = ["1", "2", "3", "4", "O", "X"]
         for raw, want in [("3", "3"), (" ③ ", "3"), ("4번", "4"), ("o", "O"), ("X", "X"), (2, "2")]:
             self.assertEqual(ai.normalize_answer(raw, allowed), want)
+        self.assertEqual(ai.normalize_answer("none", allowed + ["none"]), "none")
+        self.assertEqual(ai.normalize_answer("없음", allowed + ["none"]), "none")
         with self.assertRaises(ValueError):
             ai.normalize_answer("5", allowed)
         with self.assertRaises(ValueError):
@@ -507,6 +544,9 @@ class AiTests(unittest.TestCase):
             self.assertEqual(answer, ("3", "계산함"))
             self.assertEqual(_Handler.seen, {"key": "sk-test", "model": "test-model", "has_image": True})
 
+            _Handler.reply = (200, {"content": [{"type": "text", "text": '{"reason": "영상 장면", "answer": "none"}'}]})
+            self.assertEqual(ai.solve(quiz_frame(), "sk-test", "m", ["1", "2"]), ("none", "영상 장면"))
+
             _Handler.reply = (401, {"error": {"message": "invalid x-api-key"}})
             with self.assertRaises(RuntimeError) as ctx:
                 ai.solve(quiz_frame(True), "bad", "m", ["1"])
@@ -523,23 +563,28 @@ class QuizConfigTests(unittest.TestCase):
             path = Path(tmp) / "config.json"
             cfg = Config()
             cfg.quiz.enabled = True
-            cfg.quiz.trigger_image = "quiz_trigger.png"
+            cfg.quiz.use_window = False
+            cfg.quiz.next_image = "quiz_next.png"
             cfg.quiz.region = [10, 20, 300, 200]
             cfg.quiz.points["3"] = [5, 6]
             cfg.quiz.points["submit"] = [7, 8]
             cfg.quiz.api_key = "sk-x"
+            cfg.quiz.next_wait = 5
             cfg.save(path)
             back = Config.load(path)
             self.assertTrue(back.quiz.enabled)
+            self.assertFalse(back.quiz.use_window)
+            self.assertEqual(back.quiz.next_image, "quiz_next.png")
             self.assertEqual(back.quiz.region, [10, 20, 300, 200])
             self.assertEqual((back.quiz.points["3"], back.quiz.points["submit"], back.quiz.points["1"]),
                              ([5, 6], [7, 8], None))
-            self.assertEqual(back.quiz.api_key, "sk-x")
+            self.assertEqual((back.quiz.api_key, back.quiz.next_wait), ("sk-x", 5.0))
 
             path.write_text(json.dumps({"quiz": {"enabled": "yes", "region": [1, 2], "points": {"1": [1], "2": "x"},
-                                                 "model": 5}}), encoding="utf-8")
+                                                 "model": 5, "use_window": "no"}}), encoding="utf-8")
             bad = Config.load(path)
             self.assertFalse(bad.quiz.enabled)
+            self.assertTrue(bad.quiz.use_window)             # 값이 깨지면 기본값(창 전체 사용)
             self.assertIsNone(bad.quiz.region)
             self.assertTrue(all(v is None for v in bad.quiz.points.values()))
             self.assertEqual(bad.quiz.model, "claude-sonnet-5-5")
@@ -550,23 +595,26 @@ class QuizConfigTests(unittest.TestCase):
             cfg = Config()
             self.assertEqual(build_quiz(cfg, images), (None, ""))                 # 꺼짐
             cfg.quiz.enabled = True
-            self.assertIn("이미지", build_quiz(cfg, images)[1])
-            imwrite_unicode(images / "quiz_trigger.png", QUIZ_TPL)
-            cfg.quiz.trigger_image = "quiz_trigger.png"
-            self.assertIn("영역", build_quiz(cfg, images)[1])
-            cfg.quiz.region = [0, 0, 20, 10]                                      # 이미지(30x20)보다 작음
-            self.assertIn("큽니다", build_quiz(cfg, images)[1])
-            cfg.quiz.region = [0, 0, 300, 200]
-            self.assertIn("좌표", build_quiz(cfg, images)[1])
+            self.assertIn("영역", build_quiz(cfg, images)[1])                    # 영역 없음
+            region = (0, 0, 300, 200)                                             # 창 전체 사용 시 GUI가 넘겨주는 영역
+            self.assertIn("좌표", build_quiz(cfg, images, region)[1])
             cfg.quiz.points["2"] = [1, 1]
             old = os.environ.pop("ANTHROPIC_API_KEY", None)
             try:
-                self.assertIn("API 키", build_quiz(cfg, images)[1])
+                self.assertIn("API 키", build_quiz(cfg, images, region)[1])
                 os.environ["ANTHROPIC_API_KEY"] = "sk-env"
-                plan, problem = build_quiz(cfg, images)
+                plan, problem = build_quiz(cfg, images, region)
                 self.assertEqual(problem, "")
-                self.assertEqual(plan.points, {"2": (1, 1)})
-                self.assertEqual(plan.region, (0, 0, 300, 200))
+                self.assertEqual((plan.points, plan.region, plan.next_template), ({"2": (1, 1)}, region, None))
+
+                cfg.quiz.region = [5, 6, 300, 200]                                # 직접 지정한 영역
+                self.assertEqual(build_quiz(cfg, images)[0].region, (5, 6, 300, 200))
+
+                cfg.quiz.next_image = "quiz_next.png"                             # 파일 없음
+                self.assertIn("읽을 수", build_quiz(cfg, images, region)[1])
+                imwrite_unicode(images / "quiz_next.png", NEXT_TPL)
+                self.assertIsNotNone(build_quiz(cfg, images, region)[0].next_template)
+                self.assertIn("큽니다", build_quiz(cfg, images, (0, 0, 20, 10))[1])
             finally:
                 os.environ.pop("ANTHROPIC_API_KEY", None)
                 if old is not None:

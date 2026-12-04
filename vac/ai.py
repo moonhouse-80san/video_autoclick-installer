@@ -29,8 +29,9 @@ def encode_image(frame: np.ndarray) -> str:
 def build_prompt(allowed: Sequence[str]) -> str:
     options = ", ".join(f'"{a}"' for a in allowed)
     return (
-        "이 이미지는 퀴즈 화면입니다. 문제를 읽고 정답을 고르세요.\n"
+        "이 이미지는 강의 화면의 일부입니다. 객관식(최대 5지선다) 또는 OX 문제가 출제되어 있으면 정답을 고르세요.\n"
         "- 객관식은 보기 번호를 아라비아 숫자로(①→1, ②→2 ...), OX 문제는 O 또는 X로 답합니다.\n"
+        "- 문제가 없는 화면(영상 장면, 강의 슬라이드, 정답/결과 안내 화면 등)이면 answer에 \"none\"을 쓰세요.\n"
         f"- answer에 쓸 수 있는 값: {options}\n"
         '- 반드시 {"reason": "근거를 1~2문장으로", "answer": "값"} 형태의 JSON만 출력하세요.'
     )
@@ -46,6 +47,8 @@ def extract_json(text: str) -> dict:
 def normalize_answer(raw, allowed: Sequence[str]) -> str:
     value = str(raw).strip()
     value = _CIRCLED.get(value, value).upper().rstrip("번.) ")
+    if value in ("NONE", "없음", "해당없음"):
+        value = "none"
     if value not in allowed:
         raise ValueError(f"AI 응답을 해석할 수 없습니다: {raw!r} (허용: {', '.join(allowed)})")
     return value
@@ -54,13 +57,14 @@ def normalize_answer(raw, allowed: Sequence[str]) -> str:
 def solve(frame: np.ndarray, api_key: str, model: str, allowed: Sequence[str],
           timeout: float = 60.0) -> tuple[str, str]:
     """(정답 값, 근거)를 돌려줍니다. 실패하면 RuntimeError/ValueError."""
+    options = list(allowed) + ["none"]   # none = 문제가 없는 화면
     body = {
         "model": model or DEFAULT_MODEL,
         "max_tokens": 500,
         "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                          "data": encode_image(frame)}},
-            {"type": "text", "text": build_prompt(allowed)},
+            {"type": "text", "text": build_prompt(options)},
         ]}],
     }
     req = urllib.request.Request(
@@ -84,4 +88,4 @@ def solve(frame: np.ndarray, api_key: str, model: str, allowed: Sequence[str],
         raise RuntimeError("AI 응답 시간이 초과되었습니다.") from None
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
     obj = extract_json(text)
-    return normalize_answer(obj.get("answer"), allowed), str(obj.get("reason", "")).strip()
+    return normalize_answer(obj.get("answer"), options), str(obj.get("reason", "")).strip()

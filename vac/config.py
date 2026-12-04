@@ -84,15 +84,17 @@ def _valid_point(pt) -> bool:
 
 @dataclass
 class Quiz:
-    """문제 화면이 나타나면 AI(Claude)로 풀어 정답 위치를 클릭하는 기능.
+    """문제 영역이 바뀌어 멈추면 AI(Claude)가 문제인지 판단해 풀고 정답 위치를 클릭하는 기능.
     region/points는 대상 창이 있으면 창 기준, 없으면 화면 기준 좌표입니다."""
     enabled: bool = False
-    trigger_image: str = ""                 # 문제 화면이 떴다는 신호 이미지 (문제 영역 안에서 찾음)
-    region: list[int] | None = None         # 문제+보기가 보이는 영역 [left, top, width, height]
+    use_window: bool = True                 # 대상 창이 지정돼 있으면 창 전체를 문제 영역으로 사용
+    region: list[int] | None = None         # 직접 지정한 문제 영역 [left, top, width, height]
+    next_image: str = ""                    # 정답 클릭 후 누를 '다음/제출' 버튼 이미지 (images 폴더 안 파일명)
     points: dict[str, list[int] | None] = field(default_factory=lambda: {k: None for k in QUIZ_KEYS})
     model: str = "claude-sonnet-5-5"
     api_key: str = ""                       # 비워 두면 환경변수 ANTHROPIC_API_KEY 사용
-    submit_delay: float = 1.0               # 정답 클릭 후 제출 클릭까지 대기(초)
+    submit_delay: float = 1.0               # 정답 클릭 후 다음/제출 버튼을 찾기까지 대기(초)
+    next_wait: float = 10.0                 # 다음/제출 버튼 이미지가 나타나길 기다리는 최대 시간(초)
 
 
 @dataclass
@@ -166,7 +168,9 @@ class Config:
             q = cfg.quiz
             q.enabled = _coerce(q.enabled, qraw.get("enabled"))
             q.submit_delay = _coerce(q.submit_delay, qraw.get("submit_delay"))
-            for name in ("trigger_image", "model", "api_key"):
+            q.next_wait = _coerce(q.next_wait, qraw.get("next_wait"))
+            q.use_window = _coerce(q.use_window, qraw.get("use_window"))
+            for name in ("next_image", "model", "api_key"):
                 if isinstance(qraw.get(name), str):
                     setattr(q, name, qraw[name])
             if _valid_region(qraw.get("region")):

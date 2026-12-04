@@ -81,6 +81,7 @@ class App:
         self._target: WindowTarget | None = None
         self.step_widgets: list[dict] = []
         self.b_quiz = tk.BooleanVar()
+        self.b_quiz_window = tk.BooleanVar()
         self.v_api_key = tk.StringVar()
         self.v_model = tk.StringVar()
         self.quiz_region_text = tk.StringVar()
@@ -541,6 +542,7 @@ class App:
         self.b_restore_win.set(s.restore_window)
         q = self.cfg.quiz
         self.b_quiz.set(q.enabled)
+        self.b_quiz_window.set(q.use_window)
         self.v_api_key.set(q.api_key)
         self.v_model.set(q.model)
 
@@ -578,6 +580,7 @@ class App:
         s.restore_window = self.b_restore_win.get()
         qz = self.cfg.quiz
         qz.enabled = self.b_quiz.get()
+        qz.use_window = self.b_quiz_window.get()
         qz.api_key = self.v_api_key.get().strip()
         qz.model = self.v_model.get().strip() or ai.DEFAULT_MODEL
         return True
@@ -830,25 +833,17 @@ class App:
 
     # ------------------------------------------------------ AI 문제 풀기
     def _build_quiz(self, parent):
-        ttk.Checkbutton(parent, text="문제가 나타나면 AI로 풀어서 정답을 클릭", variable=self.b_quiz).pack(anchor="w")
+        ttk.Checkbutton(parent, text="문제가 나오면 AI로 풀어서 정답을 클릭", variable=self.b_quiz).pack(anchor="w")
 
-        box1 = ttk.LabelFrame(parent, text="① 문제 화면 감지", padding=8)
+        box1 = ttk.LabelFrame(parent, text="① 문제 영역", padding=8)
         box1.pack(fill="x", pady=(6, 0))
-        self.quiz_img_label = ttk.Label(box1, text="이미지 없음", width=14, anchor="center", relief="groove")
-        self.quiz_img_label.grid(row=0, column=0, rowspan=2, padx=(0, 8))
-        bf = ttk.Frame(box1)
-        bf.grid(row=0, column=1, sticky="w")
-        ttk.Button(bf, text="이미지 캡처", command=self.capture_quiz_image).pack(side="left")
-        ttk.Button(bf, text="파일 선택", command=self.load_quiz_image).pack(side="left", padx=4)
-        ttk.Button(bf, text="삭제", width=5, command=self.clear_quiz_image).pack(side="left")
-        rf = ttk.Frame(box1)
-        rf.grid(row=1, column=1, sticky="w", pady=(6, 0))
-        ttk.Label(rf, textvariable=self.quiz_region_text, width=32).pack(side="left")
-        ttk.Button(rf, text="문제 영역 지정", command=self.pick_quiz_region).pack(side="left")
-        ttk.Label(box1, text="문제 영역(지문+보기)을 드래그로 지정하고, 그 안에 문제가 뜰 때마다 보이는 "
-                             "제목/버튼 부분을 이미지로 등록하세요. 이 이미지가 보이면 문제로 판단합니다.",
-                  foreground="#666", wraplength=360, justify="left").grid(row=2, column=0, columnspan=2,
-                                                                         sticky="w", pady=(6, 0))
+        ttk.Checkbutton(box1, text="대상 창 전체를 문제 영역으로 사용 ('영역 · 단계' 탭의 창 지정)",
+                        variable=self.b_quiz_window, command=self._refresh_quiz).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(box1, textvariable=self.quiz_region_text, width=36).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Button(box1, text="문제 영역 지정(드래그)", command=self.pick_quiz_region).grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(box1, text="이 영역이 바뀐 뒤 멈추면 AI가 '문제인지' 판단하고, 문제면 풉니다. "
+                             "문제마다 이미지를 등록할 필요가 없습니다.",
+                  foreground="#666", wraplength=380, justify="left").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         box2 = ttk.LabelFrame(parent, text="② 정답 클릭 좌표 (쓰는 것만 지정)", padding=8)
         box2.pack(fill="x", pady=(8, 0))
@@ -861,28 +856,58 @@ class App:
             ttk.Button(box2, text="×", width=3, command=partial(self.clear_quiz_point, key)).grid(
                 row=r, column=c + 3, padx=(2, 12))
 
-        box3 = ttk.LabelFrame(parent, text="③ AI 설정", padding=8)
+        box3 = ttk.LabelFrame(parent, text="③ 정답 체크 후 누를 버튼 (다음 / 제출)", padding=8)
         box3.pack(fill="x", pady=(8, 0))
-        ttk.Label(box3, text="API 키").grid(row=0, column=0, sticky="w")
-        ttk.Entry(box3, textvariable=self.v_api_key, show="*", width=34).grid(row=0, column=1, columnspan=2,
+        self.quiz_next_label = ttk.Label(box3, text="이미지 없음", width=14, anchor="center", relief="groove")
+        self.quiz_next_label.grid(row=0, column=0, rowspan=2, padx=(0, 8))
+        bf = ttk.Frame(box3)
+        bf.grid(row=0, column=1, sticky="w")
+        ttk.Button(bf, text="이미지 캡처", command=self.capture_next_image).pack(side="left")
+        ttk.Button(bf, text="파일 선택", command=self.load_next_image).pack(side="left", padx=4)
+        ttk.Button(bf, text="삭제", width=5, command=self.clear_next_image).pack(side="left")
+        ttk.Label(box3, text="정답을 클릭한 뒤 이 이미지가 보이면 클릭합니다. 문제 영역 안에 있어야 하며, "
+                             "이미지가 없으면 ②의 '제출' 좌표를 씁니다.",
+                  foreground="#666", wraplength=270, justify="left").grid(row=1, column=1, sticky="w", pady=(6, 0))
+
+        box4 = ttk.LabelFrame(parent, text="④ AI 설정", padding=8)
+        box4.pack(fill="x", pady=(8, 0))
+        ttk.Label(box4, text="API 키").grid(row=0, column=0, sticky="w")
+        ttk.Entry(box4, textvariable=self.v_api_key, show="*", width=34).grid(row=0, column=1, columnspan=2,
                                                                               sticky="w", padx=6)
-        ttk.Label(box3, text="모델").grid(row=1, column=0, sticky="w")
-        ttk.Entry(box3, textvariable=self.v_model, width=22).grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        ttk.Button(box3, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
-        ttk.Label(box3, text="API 키는 config.json에 저장되며, 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
-                             "문제 화면 이미지는 AI 서버로 전송됩니다. 'AI 테스트'는 지금 화면에 떠 있는 문제로 "
-                             "키·영역·정답 형식을 확인합니다.",
-                  foreground="#666", wraplength=360, justify="left").grid(row=2, column=0, columnspan=3,
+        ttk.Label(box4, text="모델").grid(row=1, column=0, sticky="w")
+        ttk.Entry(box4, textvariable=self.v_model, width=22).grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Button(box4, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
+        ttk.Label(box4, text="API 키는 config.json에 저장되며, 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
+                             "문제 영역 이미지는 AI 서버로 전송됩니다. 'AI 테스트'는 지금 화면의 문제 영역으로 "
+                             "키·영역·정답 형식을 확인합니다. (클릭 안 함)",
+                  foreground="#666", wraplength=380, justify="left").grid(row=2, column=0, columnspan=3,
                                                                          sticky="w", pady=(4, 0))
+
+    def _resolve_quiz_region(self):
+        """'창 전체 사용'이 켜져 있고 대상 창이 있으면 창 전체(창 기준), 아니면 직접 지정한 영역. 없으면 None."""
+        q = self.cfg.quiz
+        if self.b_quiz_window.get():
+            t = self._get_target()
+            if t:
+                client = self._client_rect(t)
+                if client is None:
+                    return None
+                return (0, 0, client[2], client[3])
+        return tuple(q.region) if q.region else None
 
     def _refresh_quiz(self):
         q = self.cfg.quiz
-        img_file = (self.images_dir / q.trigger_image) if q.trigger_image else None
+        img_file = (self.images_dir / q.next_image) if q.next_image else None
         frame = imread_unicode(img_file) if img_file and img_file.exists() else None
-        self._show_photo("quiz", self.quiz_img_label, frame, 112, 63, "이미지 없음", 14)
+        self._show_photo("quiz_next", self.quiz_next_label, frame, 112, 63, "이미지 없음", 14)
         r = q.region
-        suffix = " (창 기준)" if self.cfg.target else ""
-        self.quiz_region_text.set("문제 영역 미지정" if not r else f"X={r[0]}, Y={r[1]}  {r[2]}×{r[3]}{suffix}")
+        if self.b_quiz_window.get() and self._get_target():
+            self.quiz_region_text.set("대상 창 전체를 문제 영역으로 사용")
+        elif r:
+            suffix = " (창 기준)" if self.cfg.target else ""
+            self.quiz_region_text.set(f"X={r[0]}, Y={r[1]}  {r[2]}×{r[3]}{suffix}")
+        else:
+            self.quiz_region_text.set("문제 영역 미지정 (창을 지정하거나 드래그로 지정)")
         for key in QUIZ_KEYS:
             pt = q.points.get(key)
             self.quiz_point_vars[key].set(f"({pt[0]}, {pt[1]})" if pt else "미지정")
@@ -912,33 +937,33 @@ class App:
             messagebox.showerror(title, "클릭 위치가 대상 창 밖입니다. 창 안쪽을 클릭하세요.")
         return out
 
-    def _store_quiz_image(self, frame):
-        path = self.images_dir / "quiz_trigger.png"
+    def _store_next_image(self, frame):
+        path = self.images_dir / "quiz_next.png"
         try:
             self.images_dir.mkdir(parents=True, exist_ok=True)
             imwrite_unicode(path, frame)
         except OSError as exc:
             messagebox.showerror("이미지 저장", f"이미지를 저장하지 못했습니다.\n{exc}")
             return
-        self.cfg.quiz.trigger_image = path.name
+        self.cfg.quiz.next_image = path.name
         self._save()
         self._refresh_quiz()
-        self._log(f"문제 감지 이미지 등록 ({frame.shape[1]}×{frame.shape[0]})")
+        self._log(f"다음/제출 버튼 이미지 등록 ({frame.shape[1]}×{frame.shape[0]})")
 
-    def capture_quiz_image(self):
-        select_region(self.root, self._on_quiz_image_rect,
-                      "문제 화면에서 늘 보이는 부분(제목/버튼 등)을 드래그하세요\n(Esc / 우클릭: 취소)")
+    def capture_next_image(self):
+        select_region(self.root, self._on_next_image_rect,
+                      "정답 체크 후 누를 버튼(다음/제출)을 드래그하세요\n(Esc / 우클릭: 취소)")
 
-    def _on_quiz_image_rect(self, rect):
+    def _on_next_image_rect(self, rect):
         if not rect:
             return
         frame = self._grab(rect)
         if frame is not None:
-            self._store_quiz_image(frame)
+            self._store_next_image(frame)
 
-    def load_quiz_image(self):
+    def load_next_image(self):
         path = filedialog.askopenfilename(
-            title="문제 감지 이미지 선택",
+            title="다음/제출 버튼 이미지 선택",
             filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp"), ("모든 파일", "*.*")])
         if not path:
             return
@@ -946,22 +971,22 @@ class App:
         if frame is None:
             messagebox.showerror("이미지 선택", "이미지를 읽을 수 없습니다.")
             return
-        self._store_quiz_image(frame)
+        self._store_next_image(frame)
 
-    def clear_quiz_image(self):
+    def clear_next_image(self):
         q = self.cfg.quiz
-        if q.trigger_image:
+        if q.next_image:
             try:
-                (self.images_dir / q.trigger_image).unlink(missing_ok=True)
+                (self.images_dir / q.next_image).unlink(missing_ok=True)
             except OSError:
                 pass
-        q.trigger_image = ""
+        q.next_image = ""
         self._save()
         self._refresh_quiz()
 
     def pick_quiz_region(self):
         select_region(self.root, self._on_quiz_region,
-                      "문제와 보기가 모두 보이는 영역을 드래그하세요\n(Esc / 우클릭: 취소)")
+                      "문제가 나타나는 영역을 드래그하세요\n(Esc / 우클릭: 취소)")
 
     def _on_quiz_region(self, rect):
         if not rect:
@@ -970,6 +995,7 @@ class App:
         if rect is None:
             return
         self.cfg.quiz.region = list(rect)
+        self.b_quiz_window.set(False)   # 직접 지정했으니 창 전체 사용은 끔
         self._save()
         self._refresh_quiz()
         self._log(f"문제 영역 지정: X={rect[0]}, Y={rect[1]}, {rect[2]}×{rect[3]}")
@@ -996,10 +1022,11 @@ class App:
         self._refresh_quiz()
 
     def test_ai(self):
-        """지금 화면에 떠 있는 문제 영역을 AI에 보내 키/영역/응답 형식을 확인합니다. (클릭은 하지 않음)"""
+        """지금 화면의 문제 영역을 AI에 보내 키/영역/응답 형식을 확인합니다. (클릭은 하지 않음)"""
         q = self.cfg.quiz
-        if not q.region:
-            messagebox.showinfo("AI 테스트", "먼저 문제 영역을 지정하세요.")
+        rect = self._resolve_quiz_region()
+        if rect is None:
+            messagebox.showinfo("AI 테스트", "먼저 문제 영역을 지정하세요. (대상 창 지정 + '창 전체 사용', 또는 드래그)")
             return
         key = self.v_api_key.get().strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
         if not key:
@@ -1007,12 +1034,12 @@ class App:
             return
         model = self.v_model.get().strip() or ai.DEFAULT_MODEL
         allowed = [k for k in QUIZ_KEYS if k != "submit" and q.points.get(k)] or ["1", "2", "3", "4", "5", "O", "X"]
-        rect = tuple(q.region)
 
         def work(frame):
             try:
                 answer, reason = ai.solve(frame, key, model, allowed)
-                self.ui_queue.put(("info", "AI 테스트", f"AI 정답: {answer}\n\n근거: {reason}"))
+                head = "AI 판단: 문제가 없는 화면입니다." if answer == "none" else f"AI 정답: {answer}"
+                self.ui_queue.put(("info", "AI 테스트", f"{head}\n\n근거: {reason}"))
             except Exception as exc:
                 self.ui_queue.put(("info", "AI 테스트 실패", str(exc)))
 
@@ -1023,13 +1050,13 @@ class App:
             threading.Thread(target=work, args=(frame,), daemon=True).start()
 
         if self._get_target():
-            launch(self._preview_grab(rect))
+            launch(self._preview_grab(tuple(rect)))
             return
         self.root.withdraw()
 
         def go():
             try:
-                frame = self._grab(rect)
+                frame = self._grab(tuple(rect))
             finally:
                 self.root.deiconify()
             launch(frame)
@@ -1047,7 +1074,8 @@ class App:
         if not self._apply_settings():
             return
         plans = build_plans(self.cfg, self.images_dir, self._log)
-        quiz, problem = build_quiz(self.cfg, self.images_dir)
+        quiz, problem = build_quiz(self.cfg, self.images_dir,
+                                   self._resolve_quiz_region() if self.cfg.quiz.enabled else None)
         if problem:
             messagebox.showwarning("AI 문제 풀기 설정", problem)
             return
