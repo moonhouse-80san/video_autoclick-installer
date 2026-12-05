@@ -8,8 +8,9 @@
 
 ## 📥 다운로드 및 설치 방법
 1. [VideoAutoClick-Setup-3.0.exe 다운로드](https://github.com/moonhouse-80san/free/raw/master/VideoAutoClick-Setup-3.0.exe) (약 75.5MB)
-   - **파일 이름은 3.0이지만 2026-12-05에 다시 올라온 빌드로, 코드는 V3.0.1 기준입니다.** 79MB 파일이라 릴리스 첨부로는 올릴 수 없어 `free` 저장소에 두었습니다.
-   - 릴리스 페이지에서도 안내합니다: [V3.0.1 릴리스](https://github.com/moonhouse-80san/video_autoclick-installer/releases/tag/V3.0.1)
+   - 이 설치 파일은 2026-12-05에 다시 올라온 **V3.0 코드 빌드**입니다. V3.0.1 변경 사항은 들어 있지 않습니다.
+   - **V3.0.1로 쓰려면** 아래 'V3.0.1 적용 방법'처럼 `vac` 폴더 파일을 덮어쓰거나, master 소스에서 `build_exe.bat` → `installer/VideoAutoClick.iss` 순서로 직접 빌드하세요.
+   - 79MB 파일이라 릴리스 첨부로는 올릴 수 없어 `free` 저장소에 두었습니다. 릴리스 페이지: [V3.0.1 릴리스](https://github.com/moonhouse-80san/video_autoclick-installer/releases/tag/V3.0.1)
 2. 내려받은 `VideoAutoClick-Setup-3.0.exe`를 실행해 설치한 뒤 **VideoAutoClick**을 실행합니다.
 3. 프로그램이 실행되면 아래 순서로 설정합니다.
    - **감시 영역**: 동영상이 재생되는 부분을 `영역 드래그로 지정`으로 잡습니다.
@@ -37,6 +38,12 @@ V3.0 이후 달라진 점입니다.
 - 정답 후 화면이 넘어갈 때까지 일반 단계를 **최대 30초** 멈춥니다.
 - `[AI 테스트]`가 "문제가 없는 화면"도 구분해 알려 줍니다.
 - 설정 항목 변경: 문제 감지 이미지 삭제, `대상 창 전체 사용`(`use_window`)·`다음/제출 이미지`(`next_image`) 추가.
+
+### V3.0.1 적용 방법
+이미 설치해 쓰고 있다면 아래 파일만 덮어쓰면 됩니다.
+- `vac/ai.py`, `vac/detector.py`, `vac/config.py`, `vac/engine.py`, `vac/gui.py`
+- `tests/test_logic.py`, `사용설명서.txt`, `수정내용.txt`
+- 기존 `config.json`의 문제 감지 이미지 설정은 더 이상 쓰지 않고, 문제 영역·정답 좌표는 그대로 유지됩니다.
 
 자세한 수정 내역은 [`수정내용.txt`](수정내용.txt), 사용법은 [`사용설명서.txt`](사용설명서.txt)를 보세요.
 
