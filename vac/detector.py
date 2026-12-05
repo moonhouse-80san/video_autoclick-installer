@@ -60,8 +60,8 @@ class TemplateMatcher:
     def _gray(img: np.ndarray) -> np.ndarray:
         return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
-    def find(self, screen: np.ndarray, template: np.ndarray) -> Match | None:
-        """screen 안에서 template 중심 좌표(screen 기준)를 찾습니다."""
+    def best(self, screen: np.ndarray, template: np.ndarray) -> tuple[float, tuple[int, int]] | None:
+        """기준과 상관없이 가장 비슷한 위치의 (일치도, 좌상단 좌표). 비교할 수 없으면 None."""
         sh, sw = screen.shape[:2]
         th, tw = template.shape[:2]
         if th < 1 or tw < 1 or th > sh or tw > sw:
@@ -72,9 +72,15 @@ class TemplateMatcher:
         res = cv2.matchTemplate(self._gray(screen), g_t, cv2.TM_CCOEFF_NORMED)
         res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < self.threshold:
+        return float(max_val), (int(max_loc[0]), int(max_loc[1]))
+
+    def find(self, screen: np.ndarray, template: np.ndarray) -> Match | None:
+        """screen 안에서 template 중심 좌표(screen 기준)를 찾습니다."""
+        found = self.best(screen, template)
+        if found is None or found[0] < self.threshold:
             return None
-        return Match(max_loc[0] + tw // 2, max_loc[1] + th // 2, float(max_val))
+        th, tw = template.shape[:2]
+        return Match(found[1][0] + tw // 2, found[1][1] + th // 2, found[0])
 
 
 def frame_signature(frame: np.ndarray, width: int = 320) -> np.ndarray:

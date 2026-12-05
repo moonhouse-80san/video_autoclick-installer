@@ -3,6 +3,7 @@ import http.server
 import json
 import os
 import sys
+from unittest import mock
 import tempfile
 import threading
 import unittest
@@ -97,6 +98,9 @@ class TemplateTests(unittest.TestCase):
         other = rng.integers(0, 255, (20, 30, 3), dtype=np.uint8)
         self.assertIsNone(TemplateMatcher(0.85).find(screen, other))
         self.assertIsNone(TemplateMatcher(0.85).find(screen, np.full((20, 30, 3), 7, np.uint8)))
+        score, loc = TemplateMatcher(0.85).best(screen, tpl)
+        self.assertTrue(score > 0.99 and loc == (100, 50))
+        self.assertLess(TemplateMatcher(0.85).best(screen, other)[0], 0.85)   # 못 찾아도 점수는 알 수 있음
 
 
 class EngineTests(unittest.TestCase):
@@ -370,14 +374,21 @@ class WindowGrabberTests(unittest.TestCase):
 
 QUIZ_RECT = (500, 500, 300, 200)
 NEXT_TPL = np.random.default_rng(31).integers(0, 255, (20, 30, 3), dtype=np.uint8)
+RESULT_TPL = np.random.default_rng(32).integers(0, 255, (20, 30, 3), dtype=np.uint8)
+START_TPL = np.random.default_rng(33).integers(0, 255, (20, 30, 3), dtype=np.uint8)
 POINTS = {"1": (11, 11), "2": (22, 22), "3": (33, 33), "4": (44, 44), "O": (55, 55), "submit": (99, 99)}
+START_CLICK = (500 + 35, 500 + 110)     # 시작 이미지 중심(영역 기준 (35, 110))의 화면 좌표
 
 
-def screen(seed, with_next=True):
-    """문제 영역 화면: seed마다 다른(=문제마다 다른) 내용 + 고정 위치의 '다음' 버튼"""
+def screen(seed, with_next=True, with_result=False, with_start=False):
+    """문제 영역 화면: seed마다 다른(=문제마다 다른) 내용 + 고정 위치의 버튼들"""
     img = np.random.default_rng(seed).integers(0, 255, (200, 300, 3), dtype=np.uint8)
     if with_next:
         img[150:170, 200:230] = NEXT_TPL           # 버튼 중심은 영역 기준 (215, 160)
+    if with_result:
+        img[20:40, 220:250] = RESULT_TPL           # 버튼 중심은 영역 기준 (235, 30)
+    if with_start:
+        img[100:120, 20:50] = START_TPL            # 중심은 영역 기준 (35, 110)
     return img
 
 
@@ -397,17 +408,24 @@ class RectGrabber:
 
 class QuizEngineTests(unittest.TestCase):
     def run_engine(self, plans, quiz_fn, solver, *, region=(0, 0, W, H), video=lambda t: STATIC,
-                   busy_until=0.0, limit=30.0, points=None, next_template=NEXT_TPL):
+                   busy_until=0.0, limit=30.0, points=None, after=(NEXT_TPL,),
+                   start_template=None, start_click=True, enabled=True, toggles=(),
+                   start_visible_only=False):
         settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=1.0 if busy_until else 0,
                             retry_seconds=0, stuck_seconds=0)
         clock, clicks, sleeps, logs = Clock(), [], [], []
-        quiz = QuizPlan(QUIZ_RECT, points or POINTS, solver, next_template, submit_delay=1.0, next_wait=10.0)
+        quiz = QuizPlan(QUIZ_RECT, points or POINTS, solver, list(after), start_template, start_click,
+                        start_visible_only=start_visible_only, submit_delay=1.0, next_wait=10.0)
         eng = Engine(region, plans, settings, RectGrabber(clock, video, quiz_fn),
                      lambda x, y: clicks.append((round(clock.t, 1), x, y)),
                      lambda: 0.0 if clock.t < busy_until else 99.0,      # 사용자가 busy_until초까지 입력 중
                      logs.append, lambda s: None, clock, quiz=quiz, sleep=sleeps.append)
+        eng.quiz_enabled = enabled
+        pending = list(toggles)                # [(시각, 켬/끔), ...] 감시 도중 체크를 바꾸는 상황
         result = None
         while result is None and clock.t <= limit:
+            while pending and clock.t >= pending[0][0]:
+                eng.set_quiz_enabled(pending.pop(0)[1])
             result = eng.tick()
             clock.t += settings.interval
         return result, clicks, sleeps, logs
@@ -419,7 +437,7 @@ class QuizEngineTests(unittest.TestCase):
             return noise(t)
         return screen(1) if t < 20 else screen(2)
 
-    def test_solves_each_new_screen_once_and_clicks_next_image(self):
+    def test_solves_each_new_screen_once_and_clicks_after_button(self):
         calls = []
         result, clicks, sleeps, _ = self.run_engine([], self.two_questions,
                                                     lambda f: calls.append(1) or ("3", "근거"), limit=30)
@@ -449,16 +467,31 @@ class QuizEngineTests(unittest.TestCase):
         self.assertEqual(result[0], "completed")
         self.assertGreaterEqual(step_clicks[0][0], 10)                    # 문제 화면이 떠 있는 동안은 보류
 
-    def test_falls_back_to_submit_point_when_next_image_not_found(self):
+    def test_clicks_added_buttons_in_order(self):
+        result, clicks, _, _ = self.run_engine(
+            [], lambda t: screen(1, with_result=True) if t >= 3 else noise(t), lambda f: ("2", ""),
+            after=(NEXT_TPL, RESULT_TPL), limit=10)
+        self.assertEqual([(x, y) for _, x, y in clicks[:3]],
+                         [(22, 22), (500 + 215, 500 + 160), (500 + 235, 500 + 30)])   # 정답 → 버튼1 → 버튼2
+
+    def test_missing_later_button_does_not_stop_the_run(self):
+        result, clicks, sleeps, logs = self.run_engine(
+            [], lambda t: screen(1) if t >= 3 else noise(t), lambda f: ("2", ""),
+            after=(NEXT_TPL, RESULT_TPL), limit=12)
+        self.assertIsNone(result)
+        self.assertEqual(len(clicks), 2)
+        self.assertTrue(any("정답 후 버튼 2번 이미지를 찾지 못했습니다" in m for m in logs))
+
+    def test_falls_back_to_submit_point_when_first_button_not_found(self):
         result, clicks, sleeps, logs = self.run_engine(
             [], lambda t: screen(1, with_next=False) if t >= 3 else noise(t), lambda f: ("1", ""), limit=12)
         self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(11, 11), (99, 99)])
-        self.assertTrue(any("찾지 못했습니다" in m for m in logs))
+        self.assertTrue(any("제출 좌표로 대신 클릭" in m for m in logs))
         self.assertEqual(len(sleeps), 1 + int(10 / Engine.QUIZ_NEXT_POLL))
 
-    def test_submit_point_only(self):
+    def test_submit_point_only_when_no_button_images(self):
         result, clicks, sleeps, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t),
-                                                    lambda f: ("4", ""), next_template=None, limit=8)
+                                                    lambda f: ("4", ""), after=(), limit=8)
         self.assertEqual([(x, y) for _, x, y in clicks[:2]], [(44, 44), (99, 99)])
         self.assertEqual(sleeps, [1.0])
 
@@ -475,6 +508,18 @@ class QuizEngineTests(unittest.TestCase):
         self.assertEqual(result[0], "error")
         self.assertEqual(clicks, [])
         self.assertEqual(sum("AI 풀이 실패" in m for m in logs), 2)
+
+    def test_retries_immediately_after_a_failed_call(self):
+        attempts = []
+
+        def solver(frame):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("일시 오류")
+            return "1", ""
+        _, clicks, _, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t), solver, limit=10)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual((clicks[0][1], clicks[0][2]), (11, 11))
 
     def test_stops_when_answer_has_no_click_point(self):
         result, clicks, _, _ = self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t),
@@ -493,6 +538,164 @@ class QuizEngineTests(unittest.TestCase):
         self.run_engine([], lambda t: screen(100 + int(t // 3), with_next=False),
                         lambda f: calls.append(1) or ("none", ""), limit=40)
         self.assertEqual(len(calls), Engine.QUIZ_MAX_CALLS_PER_MIN)
+
+    # ---- 체크(켜기/끄기) ----
+    def test_unchecked_never_asks_ai(self):
+        calls = []
+        _, clicks, _, _ = self.run_engine([], self.two_questions, lambda f: calls.append(1) or ("3", ""),
+                                          enabled=False, limit=30)
+        self.assertEqual((calls, clicks), ([], []))
+
+    def test_unchecking_during_run_stops_looking_for_questions(self):
+        calls = []
+        _, clicks, _, logs = self.run_engine([], self.two_questions, lambda f: calls.append(1) or ("3", ""),
+                                             toggles=[(10, False)], limit=40)
+        self.assertEqual(len(calls), 1)               # 문제 A는 풀었고, 10초에 끈 뒤 나온 문제 B(20초)는 무시
+        self.assertTrue(any("껐습니다" in m for m in logs))
+
+    def test_checking_again_resumes_with_the_current_screen(self):
+        calls = []
+        self.run_engine([], self.two_questions, lambda f: calls.append(1) or ("3", ""),
+                        toggles=[(10, False), (25, True)], limit=40)
+        self.assertEqual(len(calls), 2)               # 25초에 다시 켜면 그때 떠 있는 문제 B를 풂
+
+    # ---- 퀴즈/시험 시작 이미지 ----
+    QUESTIONS = [screen(1), screen(2), screen(3), screen(1, with_start=True), screen(2, with_start=True)]
+
+    @classmethod
+    def smart_solver(cls, calls):
+        """진짜 문제 화면에는 3번, 그 밖의 화면(시작 화면 등)에는 none 을 답하는 가짜 AI. calls에는 문제 여부를 기록"""
+        def solve(frame):
+            is_question = any(np.array_equal(frame, q) for q in cls.QUESTIONS)
+            calls.append(is_question)
+            return ("3", "문제") if is_question else ("none", "시작 화면")
+        return solve
+    @staticmethod
+    def exam_flow(t):
+        """3~6초 시작 화면(시작 이미지 표시) → 6초부터 문제 화면"""
+        if t < 3:
+            return noise(t)
+        return screen(7, with_next=False, with_start=True) if t < 6 else screen(1)
+
+    def test_ai_starts_only_after_start_image_and_clicks_it(self):
+        calls = []
+        _, clicks, _, logs = self.run_engine([], self.exam_flow, self.smart_solver(calls),
+                                             start_template=START_TPL, limit=15)
+        self.assertEqual(clicks[0][1:], START_CLICK)                       # 시작 이미지를 먼저 클릭
+        self.assertEqual(sum(calls), 1)                                    # 문제 화면은 한 번 풀이
+        self.assertEqual([(x, y) for _, x, y in clicks if (x, y) == (33, 33)].__len__(), 1)
+        self.assertTrue(any("AI 문제 확인 시작" in m for m in logs))
+
+    def test_start_without_clicking(self):
+        calls = []
+        _, clicks, _, _ = self.run_engine([], self.exam_flow, self.smart_solver(calls),
+                                          start_template=START_TPL, start_click=False, limit=15)
+        self.assertNotIn(START_CLICK, [c[1:] for c in clicks])
+        self.assertEqual(sum(calls), 1)
+
+    def test_question_screen_that_keeps_the_start_image_is_still_solved(self):
+        """시작 이미지가 문제 화면에도 계속 보이는 경우(예: 퀴즈 제목)에도 그 화면의 문제를 풀어야 함"""
+        calls = []
+        _, clicks, _, _ = self.run_engine([], lambda t: screen(1, with_start=True) if t >= 3 else noise(t),
+                                          self.smart_solver(calls), start_template=START_TPL, limit=15)
+        self.assertEqual(sum(calls), 1)
+        self.assertIn((33, 33), [c[1:] for c in clicks])
+
+    def test_waiting_for_start_image_reports_match_score(self):
+        _, _, _, logs = self.run_engine([], lambda t: screen(1), lambda f: ("1", ""),
+                                        start_template=START_TPL, limit=35)
+        self.assertTrue(any("시작 이미지를 기다리는 중 (현재 일치도" in m for m in logs))
+
+
+    # ---- 시작 이미지가 사라지면 AI 확인 중지 ----
+    @staticmethod
+    def header_then_slides(t):
+        """3~20초 퀴즈 화면(시작 이미지=제목이 계속 보임) → 20초부터 강의 슬라이드(3초마다 다른 화면)"""
+        if t < 3:
+            return noise(t)
+        if t < 20:
+            return screen(1, with_start=True)
+        return screen(100 + int(t // 3), with_next=False)
+
+    def test_stops_ai_checks_when_start_image_disappears(self):
+        calls = []
+        _, _, _, logs = self.run_engine([], self.header_then_slides, self.smart_solver(calls),
+                                        start_template=START_TPL, start_visible_only=True, limit=60)
+        self.assertTrue(any("시작 이미지가 사라져" in m for m in logs))
+        self.assertLessEqual(len(calls), 4)           # 문제 1회 + 사라진 직후 유예(8초) 동안의 슬라이드 몇 번뿐
+
+    def test_keeps_checking_after_start_image_disappears_when_option_is_off(self):
+        calls = []
+        self.run_engine([], self.header_then_slides, self.smart_solver(calls),
+                        start_template=START_TPL, start_visible_only=False, limit=60)
+        self.assertEqual(len(calls), Engine.QUIZ_MAX_CALLS_PER_MIN)   # 슬라이드마다 계속 호출(분당 상한까지)
+
+    def test_resumes_when_start_image_comes_back(self):
+        calls = []
+
+        def flow(t):
+            if t < 3:
+                return noise(t)
+            if t < 15:
+                return screen(1, with_start=True)                       # 문제 1
+            if t < 40:
+                return screen(100 + int(t // 3), with_next=False)       # 슬라이드
+            if t < 55:
+                return screen(2, with_start=True)                       # 문제 2 (시작 이미지 다시 등장)
+            return noise(t)
+        _, clicks, _, _ = self.run_engine([], flow, self.smart_solver(calls), start_template=START_TPL,
+                                          start_click=False, start_visible_only=True, limit=70)
+        self.assertEqual(sum(calls), 2)
+
+    def test_brief_flicker_of_start_image_does_not_end_the_session(self):
+        calls = []
+
+        def flow(t):
+            if t < 3:
+                return noise(t)
+            if 10 <= t < 12:                                            # 2초 동안만 시작 이미지가 가려짐(유예 8초 미만)
+                return screen(5, with_next=False)
+            return screen(1, with_start=True) if t < 14 else screen(2, with_start=True)
+        _, _, _, logs = self.run_engine([], flow, self.smart_solver(calls), start_template=START_TPL,
+                                        start_click=False, start_visible_only=True, limit=30)
+        self.assertFalse(any("시작 이미지가 사라져" in m for m in logs))
+        self.assertGreaterEqual(sum(calls), 2)                          # 가림 이후 나온 문제 2도 계속 풂
+
+    def test_no_ai_calls_before_the_start_image_appears(self):
+        calls = []
+        self.run_engine([], lambda t: screen(1) if t >= 3 else noise(t), lambda f: calls.append(1) or ("1", ""),
+                        start_template=START_TPL, limit=30)
+        self.assertEqual(calls, [])
+
+    def test_session_ends_after_idle_and_restarts_on_new_start_image(self):
+        calls = []
+
+        def flow(t):
+            if t < 3:
+                return noise(t)
+            if t < 6:
+                return screen(7, with_next=False, with_start=True)      # 시작 1
+            if t < 30:
+                return screen(1)                                        # 문제 (7초쯤 풀이)
+            if t < 45:
+                return screen(2)                                        # 세션 종료 뒤 나온 화면 → 무시
+            if t < 60:
+                return noise(t)
+            if t < 63:
+                return screen(8, with_next=False, with_start=True)      # 시작 2
+            return screen(3)
+        with mock.patch.object(Engine, "QUIZ_SESSION_IDLE", 20.0):
+            _, clicks, _, logs = self.run_engine([], flow, self.smart_solver(calls),
+                                                 start_template=START_TPL, limit=80)
+        self.assertEqual(sum(calls), 2)                                    # 시작1 뒤 문제1, 시작2 뒤 문제3 (세션 밖의 문제2는 무시)
+        self.assertEqual([c for c in clicks if c[1:] == START_CLICK].__len__(), 2)
+        self.assertTrue(any("끝난 것으로" in m for m in logs))
+
+    def test_start_image_that_stays_visible_does_not_restart_after_session_end(self):
+        with mock.patch.object(Engine, "QUIZ_SESSION_IDLE", 20.0):
+            _, clicks, _, _ = self.run_engine([], lambda t: screen(7, with_next=False, with_start=True) if t >= 3 else noise(t),
+                                              lambda f: ("none", ""), start_template=START_TPL, limit=60)
+        self.assertEqual([c for c in clicks if c[1:] == START_CLICK].__len__(), 1)
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -564,7 +767,10 @@ class QuizConfigTests(unittest.TestCase):
             cfg = Config()
             cfg.quiz.enabled = True
             cfg.quiz.use_window = False
-            cfg.quiz.next_image = "quiz_next.png"
+            cfg.quiz.start_image = "quiz_start.png"
+            cfg.quiz.start_click = False
+            cfg.quiz.start_visible_only = False
+            cfg.quiz.after_images = ["a.png", "", "c.png"]
             cfg.quiz.region = [10, 20, 300, 200]
             cfg.quiz.points["3"] = [5, 6]
             cfg.quiz.points["submit"] = [7, 8]
@@ -574,20 +780,36 @@ class QuizConfigTests(unittest.TestCase):
             back = Config.load(path)
             self.assertTrue(back.quiz.enabled)
             self.assertFalse(back.quiz.use_window)
-            self.assertEqual(back.quiz.next_image, "quiz_next.png")
+            self.assertEqual((back.quiz.start_image, back.quiz.start_click, back.quiz.start_visible_only),
+                             ("quiz_start.png", False, False))
+            self.assertEqual(back.quiz.after_images, ["a.png", "", "c.png"])
             self.assertEqual(back.quiz.region, [10, 20, 300, 200])
             self.assertEqual((back.quiz.points["3"], back.quiz.points["submit"], back.quiz.points["1"]),
                              ([5, 6], [7, 8], None))
             self.assertEqual((back.quiz.api_key, back.quiz.next_wait), ("sk-x", 5.0))
+            self.assertFalse(hasattr(back.quiz, "cooldown_seconds"))
 
             path.write_text(json.dumps({"quiz": {"enabled": "yes", "region": [1, 2], "points": {"1": [1], "2": "x"},
-                                                 "model": 5, "use_window": "no"}}), encoding="utf-8")
+                                                 "model": 5, "use_window": "no", "start_click": 3,
+                                                 "after_images": ["ok.png", 5, None]}}), encoding="utf-8")
             bad = Config.load(path)
             self.assertFalse(bad.quiz.enabled)
             self.assertTrue(bad.quiz.use_window)             # 값이 깨지면 기본값(창 전체 사용)
+            self.assertTrue(bad.quiz.start_click)
+            self.assertTrue(bad.quiz.start_visible_only)      # 기본값: 시작 이미지가 사라지면 중지
+            self.assertEqual(bad.quiz.after_images, ["ok.png"])
             self.assertIsNone(bad.quiz.region)
             self.assertTrue(all(v is None for v in bad.quiz.points.values()))
             self.assertEqual(bad.quiz.model, "claude-sonnet-5-5")
+
+    def test_old_next_and_result_images_are_converted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"quiz": {"next_image": "quiz_next.png", "result_image": "quiz_result.png"}}),
+                            encoding="utf-8")
+            self.assertEqual(Config.load(path).quiz.after_images, ["quiz_next.png", "quiz_result.png"])
+            path.write_text(json.dumps({"quiz": {"next_image": "quiz_next.png", "result_image": ""}}), encoding="utf-8")
+            self.assertEqual(Config.load(path).quiz.after_images, ["quiz_next.png"])
 
     def test_build_quiz_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -605,16 +827,27 @@ class QuizConfigTests(unittest.TestCase):
                 os.environ["ANTHROPIC_API_KEY"] = "sk-env"
                 plan, problem = build_quiz(cfg, images, region)
                 self.assertEqual(problem, "")
-                self.assertEqual((plan.points, plan.region, plan.next_template), ({"2": (1, 1)}, region, None))
+                self.assertEqual((plan.points, plan.region, plan.after_templates, plan.start_template),
+                                 ({"2": (1, 1)}, region, [], None))
 
                 cfg.quiz.region = [5, 6, 300, 200]                                # 직접 지정한 영역
                 self.assertEqual(build_quiz(cfg, images)[0].region, (5, 6, 300, 200))
 
-                cfg.quiz.next_image = "quiz_next.png"                             # 파일 없음
-                self.assertIn("읽을 수", build_quiz(cfg, images, region)[1])
-                imwrite_unicode(images / "quiz_next.png", NEXT_TPL)
-                self.assertIsNotNone(build_quiz(cfg, images, region)[0].next_template)
+                cfg.quiz.after_images = ["", "btn1.png", "btn2.png"]              # 빈 칸은 건너뜀, 파일 없음
+                self.assertIn("정답 후 버튼 2번", build_quiz(cfg, images, region)[1])
+                imwrite_unicode(images / "btn1.png", NEXT_TPL)
+                imwrite_unicode(images / "btn2.png", RESULT_TPL)
+                plan = build_quiz(cfg, images, region)[0]
+                self.assertEqual(len(plan.after_templates), 2)
                 self.assertIn("큽니다", build_quiz(cfg, images, (0, 0, 20, 10))[1])
+
+                cfg.quiz.start_image = "quiz_start.png"                           # 시작 이미지: 파일 없음
+                self.assertIn("시작", build_quiz(cfg, images, region)[1])
+                imwrite_unicode(images / "quiz_start.png", START_TPL)
+                plan = build_quiz(cfg, images, region)[0]
+                self.assertIsNotNone(plan.start_template)
+                self.assertTrue(plan.start_click)
+                self.assertTrue(plan.start_visible_only)
             finally:
                 os.environ.pop("ANTHROPIC_API_KEY", None)
                 if old is not None:

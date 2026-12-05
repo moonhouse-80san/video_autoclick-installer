@@ -8,7 +8,7 @@ import collections
 import os
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from typing import Callable
@@ -44,16 +44,21 @@ class QuizPlan:
     region: tuple[int, int, int, int]           # 문제가 나타나는 영역 (창 모드면 창 기준)
     points: dict[str, tuple[int, int]]          # "1".."5", "O", "X", "submit" → 클릭 좌표
     solver: Callable[[np.ndarray], tuple[str, str]]   # 영역 이미지 → (정답 | "none", 근거)
-    next_template: np.ndarray | None = None     # 정답 클릭 후 누를 '다음/제출' 버튼 이미지
+    after_templates: list[np.ndarray] = field(default_factory=list)   # 정답 후 순서대로 누를 버튼 이미지
+    start_template: np.ndarray | None = None    # 있으면 이 이미지가 나타난 뒤에만 AI가 문제를 확인
+    start_click: bool = True                    # 시작 이미지를 클릭할지
+    start_visible_only: bool = True             # 시작 이미지가 사라지면 AI 문제 확인을 멈출지
     submit_delay: float = 1.0
     next_wait: float = 10.0
 
 
-def build_quiz(config: Config, images_dir: Path, region=None) -> tuple[QuizPlan | None, str]:
+def build_quiz(config: Config, images_dir: Path, region=None,
+               ignore_enabled: bool = False) -> tuple[QuizPlan | None, str]:
     """(계획, 안내문). 기능이 꺼져 있으면 (None, ""), 설정이 부족하면 (None, 안내문).
-    region: 창 전체를 문제 영역으로 쓸 때 GUI가 계산해 넘겨주는 영역(없으면 직접 지정한 영역 사용)."""
+    region: 창 전체를 문제 영역으로 쓸 때 GUI가 계산해 넘겨주는 영역(없으면 직접 지정한 영역 사용).
+    ignore_enabled: 체크가 꺼져 있어도 설정이 충분하면 계획을 만들어 둠 (감시 도중 체크를 켜면 바로 쓰도록)."""
     q = config.quiz
-    if not q.enabled:
+    if not q.enabled and not ignore_enabled:
         return None, ""
     rect = tuple(region) if region else (tuple(q.region) if q.region else None)
     if rect is None:
@@ -63,19 +68,34 @@ def build_quiz(config: Config, images_dir: Path, region=None) -> tuple[QuizPlan 
     allowed = [k for k in QUIZ_KEYS if k in points and k != "submit"]
     if not allowed:
         return None, "AI 문제 풀기: 보기(1~5 / O / X) 클릭 좌표를 하나 이상 지정하세요."
-    next_template = None
-    if q.next_image:
-        next_template = imread_unicode(images_dir / q.next_image)
-        if next_template is None:
-            return None, "AI 문제 풀기: 다음/제출 버튼 이미지를 읽을 수 없습니다. 다시 등록하세요."
-        if next_template.shape[0] >= rect[3] or next_template.shape[1] >= rect[2]:
-            return None, "AI 문제 풀기: 다음/제출 버튼 이미지가 문제 영역보다 큽니다. 영역을 넓히거나 이미지를 작게 다시 등록하세요."
+
+    def load(name: str, title: str):
+        img = imread_unicode(images_dir / name)
+        if img is None:
+            return None, f"AI 문제 풀기: {title} 이미지를 읽을 수 없습니다. 다시 등록하세요."
+        if img.shape[0] >= rect[3] or img.shape[1] >= rect[2]:
+            return None, f"AI 문제 풀기: {title} 이미지가 문제 영역보다 큽니다. 영역을 넓히거나 이미지를 작게 다시 등록하세요."
+        return img, ""
+
+    start = None
+    if q.start_image:
+        start, problem = load(q.start_image, "시작")
+        if start is None:
+            return None, problem
+    after = []
+    for i, name in enumerate(q.after_images, 1):
+        if not name:        # 아직 캡처하지 않은 빈 칸은 건너뜀
+            continue
+        img, problem = load(name, f"정답 후 버튼 {i}번")
+        if img is None:
+            return None, problem
+        after.append(img)
     key = q.api_key.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not key:
         return None, "AI 문제 풀기: API 키를 입력하세요. (또는 환경변수 ANTHROPIC_API_KEY)"
     model = q.model.strip() or ai.DEFAULT_MODEL
     return QuizPlan(rect, points, lambda frame: ai.solve(frame, key, model, allowed),
-                    next_template, q.submit_delay, q.next_wait), ""
+                    after, start, q.start_click, q.start_visible_only, q.submit_delay, q.next_wait), ""
 
 
 def build_plans(config: Config, images_dir: Path, log: Callable[[str], None] = lambda m: None) -> list[StepPlan]:
@@ -101,7 +121,9 @@ class Engine:
     QUIZ_SETTLE = 1.0            # 화면이 이 시간 이상 그대로여야 '멈췄다'고 보고 AI에 질문
     QUIZ_MAX_CALLS_PER_MIN = 6   # 분당 AI 호출 상한 (비용 폭주 방지)
     QUIZ_HOLD_TIMEOUT = 30.0     # 정답 후 화면이 안 넘어가도 이 시간 뒤엔 일반 단계 재개
-    QUIZ_NEXT_POLL = 0.5         # 다음/제출 버튼 이미지를 찾는 간격(초)
+    QUIZ_NEXT_POLL = 0.5         # 정답 후 버튼 이미지를 찾는 간격(초)
+    QUIZ_START_LOST_GRACE = 8.0  # 시작 이미지가 이 시간(초) 계속 안 보이면 '사라졌다'고 판단 (순간적인 가림 무시)
+    QUIZ_SESSION_IDLE = 300.0    # 시작 이미지를 쓸 때: 이 시간(초) 동안 문제를 못 풀면 퀴즈/시험 종료로 보고 AI 확인을 멈춤
     QUIZ_MAX_TRIES = 2           # AI 풀이 연속 실패 허용 횟수, 넘으면 중지
     MIN_CLICK_GAP = 2.0   # 이미지 단계에서 같은 이미지를 연속 클릭하지 않도록 하는 최소 간격(초)
 
@@ -131,6 +153,7 @@ class Engine:
         self.last_click_time = -1e9
         self.quiz = quiz
         self.sleep = sleep
+        self.quiz_enabled = True      # 감시 도중 GUI의 체크를 끄면 False (AI 문제 확인 중지)
         self.quiz_tries = 0
         self.quiz_pause = False
         self.q_prev = None            # 직전 확인 때의 문제 영역 서명
@@ -138,12 +161,16 @@ class Engine:
         self.q_asked = None           # AI에게 이미 물어본 화면의 서명
         self.q_hold_since: float | None = None   # 정답을 낸 뒤 화면이 넘어가길 기다리는 중
         self.quiz_calls: collections.deque[float] = collections.deque()
+        self.quiz_active = quiz is None or quiz.start_template is None   # 시작 이미지가 없으면 항상 확인
+        self.quiz_start_ready = True      # 시작 이미지가 한 번 사라져야 다시 시작을 인정
+        self.quiz_last_activity = 0.0
+        self.quiz_start_lost_since: float | None = None
         self.last_motion: float | None = None   # 영상 영역에서 마지막으로 움직임(또는 문제 풀이)이 있던 시각
 
     # ---- 한 번의 감시 주기 -------------------------------------------------
     def tick(self) -> RunResult | None:
         now = self.clock()
-        if self.quiz is not None:
+        if self.quiz is not None and self.quiz_enabled:
             result = self._quiz_tick(now)
             if result is not None:
                 return result
@@ -151,7 +178,8 @@ class Engine:
                 self.last_motion = now   # 문제 풀이 중에는 '진행 중'으로 간주
                 return None
         if not self.plans:        # AI 문제 풀기만 쓰는 경우
-            self.status("문제 화면이 나타나길 기다리는 중...")
+            self.status("문제 화면이 나타나길 기다리는 중..." if self.quiz_enabled
+                        else "AI 문제 풀기가 꺼져 있습니다. (체크하면 다시 시작)")
             return None
         frame = self.grabber.grab_region(self.region)
         moved, ratio = self.detector.check(frame)
@@ -175,6 +203,7 @@ class Engine:
         self.quiz_pause = False
         frame = self.grabber.grab_region(q.region)
         sig = frame_signature(frame)
+        active = self._quiz_session(now, frame, sig)
 
         if self.q_hold_since is not None:
             moved_on = self.q_asked is not None and signature_diff(sig, self.q_asked) > self.QUIZ_CHANGE_RATIO
@@ -183,6 +212,8 @@ class Engine:
             else:
                 self.quiz_pause = True
 
+        if not active:
+            return None
         if self.q_prev is None or signature_diff(sig, self.q_prev) > self.QUIZ_CHANGE_RATIO:
             self.q_prev, self.q_stable_since = sig, now      # 화면이 바뀌는 중
             return None
@@ -221,30 +252,107 @@ class Engine:
 
         self.clicker(int(point[0]), int(point[1]))
         self.log(f"AI 정답 {answer} → ({point[0]}, {point[1]}) 클릭 · 근거: {reason}")
-        self._click_next(q)
+        self._click_after_buttons(q)
+        self.quiz_last_activity = now
         self.q_hold_since = self.last_click_time = self.clock()
         self.quiz_pause = True
         return None
 
-    def _click_next(self, q: QuizPlan) -> None:
-        """정답 클릭 뒤 '다음/제출' 버튼: 등록한 이미지가 나타나면 클릭, 없으면 제출 좌표를 사용."""
+    def set_quiz_enabled(self, on: bool) -> None:
+        """감시 도중 AI 문제 풀기를 켜고 끕니다. 끄면 문제 찾기(와 AI 호출)를 바로 멈춥니다."""
+        if self.quiz is None or on == self.quiz_enabled:
+            return
+        self.quiz_enabled = on
+        self.quiz_pause = False
+        self.q_hold_since = None
+        if on:   # 다시 켜면 처음 상태에서 시작
+            self.q_prev = self.q_asked = None
+            self.quiz_tries = 0
+            self.quiz_active = self.quiz.start_template is None
+            self.quiz_start_ready = True
+            self.quiz_start_lost_since = None
+        self.log("AI 문제 풀기를 켰습니다." if on else "AI 문제 풀기를 껐습니다. 문제 찾기를 멈춥니다.")
+
+    def _quiz_session(self, now: float, frame: np.ndarray, sig: np.ndarray) -> bool:
+        """시작 이미지가 등록돼 있으면, 그 이미지가 나타난 뒤에만 AI 문제 확인을 켭니다.
+        시작 후 QUIZ_SESSION_IDLE초 동안 문제를 못 풀면 종료하고, 시작 이미지가 사라졌다 다시 나타나야 재시작합니다."""
+        q = self.quiz
+        if q.start_template is None:
+            return True
+        if self.quiz_active:
+            if q.start_visible_only:
+                best = self.matcher.best(frame, q.start_template)
+                if best is not None and best[0] >= self.matcher.threshold:
+                    self.quiz_start_lost_since = None
+                elif self.quiz_start_lost_since is None:
+                    self.quiz_start_lost_since = now
+                elif now - self.quiz_start_lost_since >= self.QUIZ_START_LOST_GRACE:
+                    self.quiz_active, self.quiz_start_ready = False, True
+                    self.log("시작 이미지가 사라져 AI 문제 확인을 멈춥니다. (다시 나타나면 재개)")
+                    return False
+            if now - self.quiz_last_activity > self.QUIZ_SESSION_IDLE:
+                self.quiz_active, self.quiz_start_ready = False, False
+                self.log("퀴즈/시험이 끝난 것으로 보고 AI 문제 확인을 멈춥니다. (시작 이미지가 다시 나타나면 재개)")
+                return False
+            return True
+        best = self.matcher.best(frame, q.start_template)
+        score = best[0] if best else 0.0
+        threshold = self.matcher.threshold
+        if best is None or score < threshold:
+            self.quiz_start_ready = True
+            self.status(f"AI 문제 풀기 · 시작 이미지를 기다리는 중... (일치도 {score:.2f} / 기준 {threshold:.2f})")
+            self._note(now, f"AI 문제 풀기: 시작 이미지를 기다리는 중 (현재 일치도 {score:.2f}, 기준 {threshold:.2f})", every=30.0)
+            return False
+        if not self.quiz_start_ready or self.idle_fn() < self.settings.idle_wait:
+            return False
+        x = q.region[0] + best[1][0] + q.start_template.shape[1] // 2
+        y = q.region[1] + best[1][1] + q.start_template.shape[0] // 2
+        if q.start_click:
+            self.clicker(int(x), int(y))
+            self.log(f"퀴즈/시험 시작 이미지 발견(일치 {score:.2f}) → ({x}, {y}) 클릭 · AI 문제 확인 시작")
+            self.last_click_time = now
+        else:
+            self.log(f"퀴즈/시험 시작 이미지 발견(일치 {score:.2f}) · AI 문제 확인 시작")
+        self.quiz_active, self.quiz_start_ready = True, False
+        self.quiz_start_lost_since = None
+        self.quiz_last_activity = now
+        self.q_asked = None       # 시작 이미지가 문제 화면에 계속 보이는 경우도 있으므로, 이 화면도 문제인지 확인
+        self.q_prev = None
+        return True
+
+    def _click_after_buttons(self, q: QuizPlan) -> None:
+        """정답 클릭 뒤: 등록한 버튼 이미지를 순서대로 찾아 클릭. 이미지가 없으면 제출 좌표."""
         submit = q.points.get("submit")
-        if q.next_template is not None:
-            self.sleep(q.submit_delay)
-            for _ in range(max(1, int(q.next_wait / self.QUIZ_NEXT_POLL))):
-                hit = self.matcher.find(self.grabber.grab_region(q.region), q.next_template)
-                if hit is not None:
-                    x, y = q.region[0] + hit.cx, q.region[1] + hit.cy
-                    self.clicker(int(x), int(y))
-                    self.log(f"다음/제출 버튼 이미지 발견(일치 {hit.score:.2f}) → ({x}, {y}) 클릭")
-                    return
-                self.sleep(self.QUIZ_NEXT_POLL)
-            self.log("다음/제출 버튼 이미지를 찾지 못했습니다." + (" 제출 좌표로 대신 클릭합니다." if submit else ""))
-        elif submit:
-            self.sleep(q.submit_delay)
+        if not q.after_templates:
+            if submit:
+                self.sleep(q.submit_delay)
+                self._click_submit_point(submit)
+            return
+        self.sleep(q.submit_delay)
+        for idx, template in enumerate(q.after_templates, 1):
+            label = f"정답 후 버튼 {idx}번"
+            if not self._click_template(q, template, label):
+                first = idx == 1 and submit
+                self.log(f"{label} 이미지를 찾지 못했습니다." + (" 제출 좌표로 대신 클릭합니다." if first else ""))
+                if first:
+                    self._click_submit_point(submit)
+
+    def _click_submit_point(self, submit) -> None:
         if submit:
             self.clicker(int(submit[0]), int(submit[1]))
             self.log(f"제출 → ({submit[0]}, {submit[1]}) 클릭")
+
+    def _click_template(self, q: QuizPlan, template: np.ndarray, label: str) -> bool:
+        """문제 영역에서 template이 나타날 때까지(최대 next_wait초) 기다렸다가 클릭. 못 찾으면 False."""
+        for _ in range(max(1, int(q.next_wait / self.QUIZ_NEXT_POLL))):
+            hit = self.matcher.find(self.grabber.grab_region(q.region), template)
+            if hit is not None:
+                x, y = q.region[0] + hit.cx, q.region[1] + hit.cy
+                self.clicker(int(x), int(y))
+                self.log(f"{label} 이미지 발견(일치 {hit.score:.2f}) → ({x}, {y}) 클릭")
+                return True
+            self.sleep(self.QUIZ_NEXT_POLL)
+        return False
 
     def _image_step(self, now: float) -> RunResult | None:
         """이미지 우선순위 스캔 (1 > 2 > 3).

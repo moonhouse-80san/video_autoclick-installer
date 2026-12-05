@@ -41,6 +41,33 @@ def make_photo(img, max_w: int, max_h: int) -> tk.PhotoImage:
     return tk.PhotoImage(data=base64.b64encode(buf.tobytes()).decode("ascii"))
 
 
+class ScrollableFrame(ttk.Frame):
+    """내용이 길어지면 세로 스크롤이 생기는 프레임. 내용은 .inner 에 넣으세요."""
+
+    def __init__(self, parent, height: int = 560):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, highlightthickness=0, height=height)
+        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.vbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas)
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width))
+        self.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.bind("<Leave>", self._on_leave)
+
+    def _on_leave(self, _event):
+        widget = self.winfo_containing(*self.winfo_pointerxy())
+        if widget is not None and str(widget).startswith(str(self)):
+            return  # 자식 위젯으로 이동했을 뿐
+        self.canvas.unbind_all("<MouseWheel>")
+
+    def _on_wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -60,6 +87,7 @@ class App:
         self.ui_queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
+        self.engine: Engine | None = None
         self._photos: dict[str, tk.PhotoImage] = {}
         self._drag_src: int | None = None
         self._drag_target: int | None = None
@@ -82,6 +110,10 @@ class App:
         self.step_widgets: list[dict] = []
         self.b_quiz = tk.BooleanVar()
         self.b_quiz_window = tk.BooleanVar()
+        self.b_start_click = tk.BooleanVar()
+        self.b_start_visible = tk.BooleanVar()
+        self.quiz_start_label = None
+        self.quiz_after_container = None
         self.v_api_key = tk.StringVar()
         self.v_model = tk.StringVar()
         self.quiz_region_text = tk.StringVar()
@@ -543,6 +575,8 @@ class App:
         q = self.cfg.quiz
         self.b_quiz.set(q.enabled)
         self.b_quiz_window.set(q.use_window)
+        self.b_start_click.set(q.start_click)
+        self.b_start_visible.set(q.start_visible_only)
         self.v_api_key.set(q.api_key)
         self.v_model.set(q.model)
 
@@ -583,6 +617,8 @@ class App:
         qz.use_window = self.b_quiz_window.get()
         qz.api_key = self.v_api_key.get().strip()
         qz.model = self.v_model.get().strip() or ai.DEFAULT_MODEL
+        qz.start_click = self.b_start_click.get()
+        qz.start_visible_only = self.b_start_visible.get()
         return True
 
     def _save(self):
@@ -833,9 +869,13 @@ class App:
 
     # ------------------------------------------------------ AI 문제 풀기
     def _build_quiz(self, parent):
-        ttk.Checkbutton(parent, text="문제가 나오면 AI로 풀어서 정답을 클릭", variable=self.b_quiz).pack(anchor="w")
+        sf = ScrollableFrame(parent, height=560)
+        sf.pack(fill="both", expand=True)
+        body = sf.inner
+        ttk.Checkbutton(body, text="문제가 나오면 AI로 풀어서 정답을 클릭", variable=self.b_quiz,
+                        command=self._on_quiz_toggle).pack(anchor="w")
 
-        box1 = ttk.LabelFrame(parent, text="① 문제 영역", padding=8)
+        box1 = ttk.LabelFrame(body, text="① 문제 영역", padding=8)
         box1.pack(fill="x", pady=(6, 0))
         ttk.Checkbutton(box1, text="대상 창 전체를 문제 영역으로 사용 ('영역 · 단계' 탭의 창 지정)",
                         variable=self.b_quiz_window, command=self._refresh_quiz).grid(row=0, column=0, columnspan=2, sticky="w")
@@ -845,43 +885,76 @@ class App:
                              "문제마다 이미지를 등록할 필요가 없습니다.",
                   foreground="#666", wraplength=380, justify="left").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        box2 = ttk.LabelFrame(parent, text="② 정답 클릭 좌표 (쓰는 것만 지정)", padding=8)
+        box2 = ttk.LabelFrame(body, text="② 퀴즈 / 시험 시작 이미지 (선택)", padding=8)
         box2.pack(fill="x", pady=(8, 0))
+        self.quiz_start_label = ttk.Label(box2, text="이미지 없음", width=14, anchor="center", relief="groove")
+        self.quiz_start_label.grid(row=0, column=0, rowspan=2, padx=(0, 8))
+        bf = ttk.Frame(box2)
+        bf.grid(row=0, column=1, sticky="w")
+        ttk.Button(bf, text="이미지 캡처", command=partial(self.capture_quiz_image, "start")).pack(side="left")
+        ttk.Button(bf, text="파일 선택", command=partial(self.load_quiz_image, "start")).pack(side="left", padx=4)
+        ttk.Button(bf, text="삭제", width=5, command=self.clear_start_image).pack(side="left")
+        ttk.Checkbutton(box2, text="시작 이미지가 보이면 그 이미지를 클릭", variable=self.b_start_click).grid(
+            row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(box2, text="시작 이미지가 사라지면 AI 문제 확인 중지", variable=self.b_start_visible).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(box2, text="이 이미지가 문제 영역 안에 나타난 뒤에만 AI가 문제를 확인합니다. 비워 두면 항상 확인합니다. "
+                             "'사라지면 중지'를 켜면 이미지가 약 8초 이상 안 보일 때 확인을 멈추고, 다시 나타나면 재개합니다. "
+                             "끄면(시작 버튼처럼 눌러서 사라지는 이미지용) 시작 후 5분 동안 문제를 못 풀 때까지 계속 확인합니다.",
+                  foreground="#666", wraplength=380, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        box3 = ttk.LabelFrame(body, text="③ 정답 클릭 좌표 (쓰는 것만 지정)", padding=8)
+        box3.pack(fill="x", pady=(8, 0))
         labels = {"1": "1번", "2": "2번", "3": "3번", "4": "4번", "5": "5번", "O": "O", "X": "X", "submit": "제출"}
         for idx, key in enumerate(QUIZ_KEYS):
             r, c = idx % 4, (idx // 4) * 4
-            ttk.Label(box2, text=labels[key], width=4).grid(row=r, column=c, sticky="w", pady=2)
-            ttk.Label(box2, textvariable=self.quiz_point_vars[key], width=11).grid(row=r, column=c + 1, sticky="w")
-            ttk.Button(box2, text="지정", width=5, command=partial(self.pick_quiz_point, key)).grid(row=r, column=c + 2)
-            ttk.Button(box2, text="×", width=3, command=partial(self.clear_quiz_point, key)).grid(
+            ttk.Label(box3, text=labels[key], width=4).grid(row=r, column=c, sticky="w", pady=2)
+            ttk.Label(box3, textvariable=self.quiz_point_vars[key], width=11).grid(row=r, column=c + 1, sticky="w")
+            ttk.Button(box3, text="지정", width=5, command=partial(self.pick_quiz_point, key)).grid(row=r, column=c + 2)
+            ttk.Button(box3, text="×", width=3, command=partial(self.clear_quiz_point, key)).grid(
                 row=r, column=c + 3, padx=(2, 12))
 
-        box3 = ttk.LabelFrame(parent, text="③ 정답 체크 후 누를 버튼 (다음 / 제출)", padding=8)
-        box3.pack(fill="x", pady=(8, 0))
-        self.quiz_next_label = ttk.Label(box3, text="이미지 없음", width=14, anchor="center", relief="groove")
-        self.quiz_next_label.grid(row=0, column=0, rowspan=2, padx=(0, 8))
-        bf = ttk.Frame(box3)
-        bf.grid(row=0, column=1, sticky="w")
-        ttk.Button(bf, text="이미지 캡처", command=self.capture_next_image).pack(side="left")
-        ttk.Button(bf, text="파일 선택", command=self.load_next_image).pack(side="left", padx=4)
-        ttk.Button(bf, text="삭제", width=5, command=self.clear_next_image).pack(side="left")
-        ttk.Label(box3, text="정답을 클릭한 뒤 이 이미지가 보이면 클릭합니다. 문제 영역 안에 있어야 하며, "
-                             "이미지가 없으면 ②의 '제출' 좌표를 씁니다.",
-                  foreground="#666", wraplength=270, justify="left").grid(row=1, column=1, sticky="w", pady=(6, 0))
-
-        box4 = ttk.LabelFrame(parent, text="④ AI 설정", padding=8)
+        box4 = ttk.LabelFrame(body, text="④ 정답 체크 후 누를 버튼 (이미지, 순서대로)", padding=8)
         box4.pack(fill="x", pady=(8, 0))
-        ttk.Label(box4, text="API 키").grid(row=0, column=0, sticky="w")
-        ttk.Entry(box4, textvariable=self.v_api_key, show="*", width=34).grid(row=0, column=1, columnspan=2,
+        top_bar = ttk.Frame(box4)
+        top_bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(top_bar, text="버튼 추가:", foreground="#555").pack(side="left")
+        ttk.Button(top_bar, text="+", width=3, command=self.add_after_button).pack(side="left", padx=6)
+        ttk.Label(top_bar, text="예) 다음 / 제출 → 결과 확인", foreground="#777").pack(side="left", padx=4)
+        self.quiz_after_container = ttk.Frame(box4)
+        self.quiz_after_container.pack(fill="x")
+        ttk.Label(box4, text="정답을 클릭한 뒤 1번 → 2번 … 순서로 이미지가 보이면 차례로 클릭합니다 (각각 최대 10초 대기, "
+                             "문제 영역 안에 있어야 함). 1번을 못 찾으면 ③의 '제출' 좌표를 쓰고, 이미지가 하나도 없으면 "
+                             "'제출' 좌표만 씁니다.",
+                  foreground="#666", wraplength=380, justify="left").pack(anchor="w", pady=(4, 0))
+
+        box5 = ttk.LabelFrame(body, text="⑤ AI 설정", padding=8)
+        box5.pack(fill="x", pady=(8, 0))
+        ttk.Label(box5, text="API 키").grid(row=0, column=0, sticky="w")
+        ttk.Entry(box5, textvariable=self.v_api_key, show="*", width=34).grid(row=0, column=1, columnspan=2,
                                                                               sticky="w", padx=6)
-        ttk.Label(box4, text="모델").grid(row=1, column=0, sticky="w")
-        ttk.Entry(box4, textvariable=self.v_model, width=22).grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        ttk.Button(box4, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
-        ttk.Label(box4, text="API 키는 config.json에 저장되며, 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
-                             "문제 영역 이미지는 AI 서버로 전송됩니다. 'AI 테스트'는 지금 화면의 문제 영역으로 "
-                             "키·영역·정답 형식을 확인합니다. (클릭 안 함)",
+        ttk.Label(box5, text="모델").grid(row=1, column=0, sticky="w")
+        ttk.Entry(box5, textvariable=self.v_model, width=22).grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Button(box5, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
+        ttk.Label(box5, text="화면 감시·비교는 PC에서만 하므로 무료이고, AI를 호출할 때만 API 비용이 듭니다. "
+                             "API 키는 config.json에 저장되며 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
+                             "문제 영역 이미지는 AI 서버로 전송됩니다.",
                   foreground="#666", wraplength=380, justify="left").grid(row=2, column=0, columnspan=3,
                                                                          sticky="w", pady=(4, 0))
+
+    def _on_quiz_toggle(self):
+        """체크를 바꾸면 실행 중인 감시에도 바로 반영 (끄면 문제 찾기 중지)."""
+        on = self.b_quiz.get()
+        self.cfg.quiz.enabled = on
+        self._save()
+        eng = self.engine
+        if eng is None:
+            return
+        if eng.quiz is None:
+            if on:
+                self._log("AI 문제 풀기 설정(문제 영역·정답 좌표·API 키)이 부족해 켜지지 않았습니다. 설정 후 감시를 다시 시작하세요.")
+            return
+        eng.set_quiz_enabled(on)
 
     def _resolve_quiz_region(self):
         """'창 전체 사용'이 켜져 있고 대상 창이 있으면 창 전체(창 기준), 아니면 직접 지정한 영역. 없으면 None."""
@@ -897,9 +970,9 @@ class App:
 
     def _refresh_quiz(self):
         q = self.cfg.quiz
-        img_file = (self.images_dir / q.next_image) if q.next_image else None
-        frame = imread_unicode(img_file) if img_file and img_file.exists() else None
-        self._show_photo("quiz_next", self.quiz_next_label, frame, 112, 63, "이미지 없음", 14)
+        self._show_photo("quiz_start", self.quiz_start_label, self._load_quiz_frame(q.start_image),
+                         112, 63, "이미지 없음", 14)
+        self._rebuild_after_rows()
         r = q.region
         if self.b_quiz_window.get() and self._get_target():
             self.quiz_region_text.set("대상 창 전체를 문제 영역으로 사용")
@@ -937,33 +1010,95 @@ class App:
             messagebox.showerror(title, "클릭 위치가 대상 창 밖입니다. 창 안쪽을 클릭하세요.")
         return out
 
-    def _store_next_image(self, frame):
-        path = self.images_dir / "quiz_next.png"
+    def _load_quiz_frame(self, name):
+        if not name:
+            return None
+        path = self.images_dir / name
+        return imread_unicode(path) if path.exists() else None
+
+    def _rebuild_after_rows(self):
+        """④ 정답 후 버튼 목록을 설정에 맞게 다시 그림"""
+        q = self.cfg.quiz
+        for w in self.quiz_after_container.winfo_children():
+            w.destroy()
+        for i, name in enumerate(q.after_images):
+            row = ttk.Frame(self.quiz_after_container)
+            row.pack(fill="x", pady=3)
+            ttk.Label(row, text=f"{i + 1}번", width=4).grid(row=0, column=0, sticky="w")
+            lbl = ttk.Label(row, text="이미지 없음", width=14, anchor="center", relief="groove")
+            lbl.grid(row=0, column=1, padx=6)
+            bf = ttk.Frame(row)
+            bf.grid(row=0, column=2, sticky="w")
+            ttk.Button(bf, text="이미지 캡처", command=partial(self.capture_quiz_image, i)).pack(side="left")
+            ttk.Button(bf, text="파일 선택", command=partial(self.load_quiz_image, i)).pack(side="left", padx=4)
+            ttk.Button(bf, text="삭제", width=5, command=partial(self.remove_after, i)).pack(side="left")
+            self._show_photo(f"quiz_after_{i}", lbl, self._load_quiz_frame(name), 112, 63, "이미지 없음", 14)
+        for key in [k for k in self._photos if k.startswith("quiz_after_")
+                    and int(k.rsplit("_", 1)[1]) >= len(q.after_images)]:
+            self._photos.pop(key, None)
+
+    def add_after_button(self):
+        self.cfg.quiz.after_images.append("")
+        self._save()
+        self._rebuild_after_rows()
+        self._log(f"정답 후 버튼 {len(self.cfg.quiz.after_images)}번 추가")
+
+    def remove_after(self, idx):
+        imgs = self.cfg.quiz.after_images
+        if not 0 <= idx < len(imgs):
+            return
+        name = imgs.pop(idx)
+        if name:
+            try:
+                (self.images_dir / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._save()
+        self._rebuild_after_rows()
+
+    @staticmethod
+    def _quiz_image_title(target):
+        return "시작 이미지" if target == "start" else f"정답 후 버튼 {target + 1}번"
+
+    def _store_quiz_image(self, target, frame):
+        q = self.cfg.quiz
+        if target != "start" and not 0 <= target < len(q.after_images):
+            return
+        old = q.start_image if target == "start" else q.after_images[target]
+        fname = "quiz_start.png" if target == "start" else f"quiz_btn_{int(time.time() * 1000)}.png"
         try:
             self.images_dir.mkdir(parents=True, exist_ok=True)
-            imwrite_unicode(path, frame)
+            imwrite_unicode(self.images_dir / fname, frame)
         except OSError as exc:
             messagebox.showerror("이미지 저장", f"이미지를 저장하지 못했습니다.\n{exc}")
             return
-        self.cfg.quiz.next_image = path.name
+        if old and old != fname:
+            try:
+                (self.images_dir / old).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if target == "start":
+            q.start_image = fname
+        else:
+            q.after_images[target] = fname
         self._save()
         self._refresh_quiz()
-        self._log(f"다음/제출 버튼 이미지 등록 ({frame.shape[1]}×{frame.shape[0]})")
+        self._log(f"{self._quiz_image_title(target)} 등록 ({frame.shape[1]}×{frame.shape[0]})")
 
-    def capture_next_image(self):
-        select_region(self.root, self._on_next_image_rect,
-                      "정답 체크 후 누를 버튼(다음/제출)을 드래그하세요\n(Esc / 우클릭: 취소)")
+    def capture_quiz_image(self, target):
+        select_region(self.root, partial(self._on_quiz_image_rect, target),
+                      f"{self._quiz_image_title(target)}으로 등록할 부분을 드래그하세요\n(Esc / 우클릭: 취소)")
 
-    def _on_next_image_rect(self, rect):
+    def _on_quiz_image_rect(self, target, rect):
         if not rect:
             return
         frame = self._grab(rect)
         if frame is not None:
-            self._store_next_image(frame)
+            self._store_quiz_image(target, frame)
 
-    def load_next_image(self):
+    def load_quiz_image(self, target):
         path = filedialog.askopenfilename(
-            title="다음/제출 버튼 이미지 선택",
+            title=f"{self._quiz_image_title(target)} 이미지 선택",
             filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp"), ("모든 파일", "*.*")])
         if not path:
             return
@@ -971,16 +1106,16 @@ class App:
         if frame is None:
             messagebox.showerror("이미지 선택", "이미지를 읽을 수 없습니다.")
             return
-        self._store_next_image(frame)
+        self._store_quiz_image(target, frame)
 
-    def clear_next_image(self):
+    def clear_start_image(self):
         q = self.cfg.quiz
-        if q.next_image:
+        if q.start_image:
             try:
-                (self.images_dir / q.next_image).unlink(missing_ok=True)
+                (self.images_dir / q.start_image).unlink(missing_ok=True)
             except OSError:
                 pass
-        q.next_image = ""
+        q.start_image = ""
         self._save()
         self._refresh_quiz()
 
@@ -1074,14 +1209,14 @@ class App:
         if not self._apply_settings():
             return
         plans = build_plans(self.cfg, self.images_dir, self._log)
-        quiz, problem = build_quiz(self.cfg, self.images_dir,
-                                   self._resolve_quiz_region() if self.cfg.quiz.enabled else None)
-        if problem:
+        quiz_on = self.cfg.quiz.enabled
+        quiz, problem = build_quiz(self.cfg, self.images_dir, self._resolve_quiz_region(), ignore_enabled=True)
+        if quiz_on and problem:
             messagebox.showwarning("AI 문제 풀기 설정", problem)
             return
-        if not plans and quiz is None:
+        if not plans and not (quiz_on and quiz is not None):
             messagebox.showwarning("단계 설정 필요", "단계 중 하나 이상에 클릭 좌표나 이미지를 설정하거나, "
-                                                  "'AI 문제 풀기'를 설정하세요.")
+                                                  "'AI 문제 풀기'를 설정하고 체크하세요.")
             return
         if plans and not self.cfg.region:
             messagebox.showwarning("감시 영역 필요", "먼저 '영역 드래그로 지정'으로 동영상 영역을 지정하세요.")
@@ -1089,7 +1224,7 @@ class App:
         t = self._get_target()
         if t:  # 시작 전에 창 캡처가 되는지 확인 (검은 화면을 정지로 오인하는 사고 방지)
             try:
-                for rect in ([self.cfg.region] if plans else []) + ([quiz.region] if quiz else []):
+                for rect in ([self.cfg.region] if plans else []) + ([quiz.region] if (quiz and quiz_on) else []):
                     WindowGrabber(t).grab_region(tuple(rect))
             except Exception as exc:
                 messagebox.showerror("대상 창", f"대상 창을 캡처할 수 없어 시작하지 않았습니다.\n\n{exc}")
@@ -1100,7 +1235,7 @@ class App:
         self.stop_btn.configure(state="normal")
         self.status_var.set("감시 중...")
         steps_text = " → ".join(p.label for p in plans) or "없음"
-        self._log(f"단계: {steps_text}" + (" · AI 문제 풀기 켜짐" if quiz else ""))
+        self._log(f"단계: {steps_text}" + (" · AI 문제 풀기 켜짐" if (quiz and quiz_on) else ""))
         self.worker = threading.Thread(target=self._run_engine, args=(plans, quiz), daemon=True)
         self.worker.start()
         if self.cfg.settings.minimize_on_start:
@@ -1136,11 +1271,14 @@ class App:
                 clicker=clicker, quiz=quiz,
                 idle_fn=winapi.idle_seconds, log=self._log,
                 status=lambda text: self.ui_queue.put(("status", text)))
+            engine.quiz_enabled = self.cfg.quiz.enabled
+            self.engine = engine
             result = engine.run(self.stop_event)
         except Exception as exc:
             self.logger.error(traceback.format_exc())
             result = ("error", f"오류: {exc}")
         finally:
+            self.engine = None
             if grabber is not None:
                 grabber.close()
         self.ui_queue.put(("done", result[0], result[1]))

@@ -89,12 +89,15 @@ class Quiz:
     enabled: bool = False
     use_window: bool = True                 # 대상 창이 지정돼 있으면 창 전체를 문제 영역으로 사용
     region: list[int] | None = None         # 직접 지정한 문제 영역 [left, top, width, height]
-    next_image: str = ""                    # 정답 클릭 후 누를 '다음/제출' 버튼 이미지 (images 폴더 안 파일명)
+    start_image: str = ""                   # 퀴즈/시험이 시작될 때 나타나는 이미지 (비우면 항상 AI가 확인)
+    start_click: bool = True                # 시작 이미지가 보이면 그 이미지를 클릭
+    start_visible_only: bool = True         # 시작 이미지가 사라지면 AI 문제 확인을 멈춤 (끄면 시작 후 일정 시간 계속 확인)
+    after_images: list[str] = field(default_factory=list)   # 정답 후 순서대로 누를 버튼 이미지들 ('' = 아직 캡처 안 한 칸)
     points: dict[str, list[int] | None] = field(default_factory=lambda: {k: None for k in QUIZ_KEYS})
     model: str = "claude-sonnet-5-5"
     api_key: str = ""                       # 비워 두면 환경변수 ANTHROPIC_API_KEY 사용
     submit_delay: float = 1.0               # 정답 클릭 후 다음/제출 버튼을 찾기까지 대기(초)
-    next_wait: float = 10.0                 # 다음/제출 버튼 이미지가 나타나길 기다리는 최대 시간(초)
+    next_wait: float = 10.0                 # 정답 후 버튼 이미지가 나타나길 기다리는 최대 시간(초)
 
 
 @dataclass
@@ -169,8 +172,16 @@ class Config:
             q.enabled = _coerce(q.enabled, qraw.get("enabled"))
             q.submit_delay = _coerce(q.submit_delay, qraw.get("submit_delay"))
             q.next_wait = _coerce(q.next_wait, qraw.get("next_wait"))
+            q.start_click = _coerce(q.start_click, qraw.get("start_click"))
+            q.start_visible_only = _coerce(q.start_visible_only, qraw.get("start_visible_only"))
+            imgs = qraw.get("after_images")
+            if isinstance(imgs, list):
+                q.after_images = [x for x in imgs if isinstance(x, str)]
+            else:   # 이전 버전(다음/제출 + 결과 확인 이미지) 설정을 목록으로 변환
+                q.after_images = [qraw[k] for k in ("next_image", "result_image")
+                                  if isinstance(qraw.get(k), str) and qraw[k]]
             q.use_window = _coerce(q.use_window, qraw.get("use_window"))
-            for name in ("next_image", "model", "api_key"):
+            for name in ("start_image", "model", "api_key"):
                 if isinstance(qraw.get(name), str):
                     setattr(q, name, qraw[name])
             if _valid_region(qraw.get("region")):
