@@ -23,7 +23,7 @@ from .engine import Engine, build_plans, build_quiz
 from .overlay import pick_point, select_region
 from .target import WindowTarget, is_pickable, point_to_client, rect_to_client
 
-APP_VERSION = "V 3.0"
+APP_VERSION = "V 4.0"
 CREATOR_NAME = "MoonHouse"
 CREATOR_URL = "https://moonhouse.co.kr/"
 APP_TITLE = f"동영상 정지 감지 오토클릭  {APP_VERSION} | 제작자:{CREATOR_NAME}"
