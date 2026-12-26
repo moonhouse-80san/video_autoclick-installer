@@ -5,6 +5,9 @@ on:
   push:
     tags: ["v*"] # v2.0 같은 태그를 push해도 자동 실행
 
+permissions:
+  contents: write # V4.0 릴리스에 설치 파일을 에셋으로 첨부하기 위해 필요
+
 jobs:
   build:
     runs-on: windows-latest
@@ -73,3 +76,9 @@ jobs:
         with:
           name: VideoAutoClick-Setup
           path: installer_output/*.exe
+
+      # ---- V4.0 릴리스에 설치 파일 자동 첨부 ----
+      - name: Attach installer to V4.0 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload V4.0 "installer_output/VideoAutoClick-Setup-4.0.exe" --clobber
