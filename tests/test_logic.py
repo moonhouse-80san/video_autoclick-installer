@@ -157,7 +157,7 @@ class EngineTests(unittest.TestCase):
         with_tpl = base.copy()
         with_tpl[10:30, 10:40] = tpl  # 중심 (25, 20)
         plans = [StepPlan(0, None, tpl), StepPlan(1, (7, 7), None)]
-        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0)
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, stuck_seconds=60)
         clock, clicks = Clock(), []
 
         class G(FakeGrabber):
@@ -190,14 +190,14 @@ class EngineTests(unittest.TestCase):
 
     def test_stops_after_max_retries(self):
         plans = [StepPlan(0, (1, 1), None), StepPlan(1, (2, 2), None)]
-        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=3)
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=3, stuck_seconds=60)
         result, clicks, _ = drive(plans, lambda t: STATIC, settings, limit=200)
         self.assertEqual(result[0], "error")
         self.assertEqual(len(clicks), Engine.MAX_RETRIES + 1)
 
     def test_loop_wraps_to_first_step(self):
         plans = [StepPlan(0, (1, 1), None)]
-        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, loop=True)
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, loop=True, stuck_seconds=60)
         result, clicks, _ = drive(plans, moving_windows((0, 2), (10, 14)), settings, limit=25)
         self.assertIsNone(result)
         self.assertEqual(len(clicks), 2)
@@ -221,7 +221,7 @@ class EngineTests(unittest.TestCase):
         with_tpl2[40:60, 70:100] = tpl2  # center (85, 50)
 
         plans = [StepPlan(0, None, tpl1), StepPlan(1, None, tpl2)]
-        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, loop=True)
+        settings = Settings(freeze_seconds=5, interval=0.5, idle_wait=0, retry_seconds=0, loop=True, stuck_seconds=60)
         clock, clicks = Clock(), []
 
         class G(FakeGrabber):
@@ -267,7 +267,7 @@ class ConfigTests(unittest.TestCase):
             p.write_text('{"region":[1,2],"steps":"x","settings":{"freeze_seconds":"abc","loop":true}}', encoding="utf-8")
             cfg = Config.load(p)
             self.assertIsNone(cfg.region)
-            self.assertEqual(cfg.settings.freeze_seconds, 10.0)   # 값이 깨지면 기본값(10초)
+            self.assertEqual(cfg.settings.freeze_seconds, 5.0)    # 값이 깨지면 기본값(5초)
             self.assertTrue(cfg.settings.loop)
 
 
@@ -718,6 +718,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _GeminiHandler(http.server.BaseHTTPRequestHandler):
+    reply = (200, {})
+    seen = {}
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        parts = body["contents"][0]["parts"]
+        image = [p for p in parts if "inlineData" in p]
+        text = [p for p in parts if "text" in p]
+        _GeminiHandler.seen = {
+            "path": self.path,
+            "key": self.headers.get("x-goog-api-key"),
+            "has_image": bool(image and image[0]["inlineData"].get("mimeType") == "image/png"
+                              and image[0]["inlineData"].get("data")),
+            "prompt": text[0]["text"] if text else "",
+            "response_mime": body.get("generationConfig", {}).get("responseMimeType"),
+        }
+        code, payload = _GeminiHandler.reply
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
 class AiTests(unittest.TestCase):
     def test_normalize_answer(self):
         allowed = ["1", "2", "3", "4", "O", "X"]
@@ -760,6 +789,92 @@ class AiTests(unittest.TestCase):
             server.server_close()
 
 
+class GeminiAiTests(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), _GeminiHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.old_base, self.old_api = ai.GEMINI_API_BASE, ai.API_URL
+        ai.GEMINI_API_BASE = f"http://127.0.0.1:{self.server.server_port}/v1beta/models"
+        ai.API_URL = "http://127.0.0.1:9/should-not-be-called"     # Claude API로 새면 실패
+
+    def tearDown(self):
+        ai.GEMINI_API_BASE, ai.API_URL = self.old_base, self.old_api
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_request_payload_and_response_parsing(self):
+        _GeminiHandler.reply = (200, {"candidates": [{"content": {"parts": [
+            {"text": "생각: 3번이 맞다", "thought": True},
+            {"text": '```json\n{"reason": "계산함", "answer": "③"}\n```'}]}}]})
+        answer = ai.solve(quiz_frame(True), "AIza-test-key-123", "gemini-3.5-flash-lite",
+                          ["1", "2", "3", "4"], provider="gemini")
+        self.assertEqual(answer, ("3", "계산함"))
+        seen = _GeminiHandler.seen
+        self.assertEqual(seen["path"], "/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        self.assertEqual(seen["key"], "AIza-test-key-123")            # x-goog-api-key 헤더
+        self.assertNotIn("AIza-test-key-123", seen["path"])           # 키가 주소(로그)에 남지 않음
+        self.assertTrue(seen["has_image"])
+        self.assertEqual(seen["response_mime"], "application/json")
+        self.assertIn('"none"', seen["prompt"])
+
+    def test_body_schema_default_model_and_none_answer(self):
+        body = ai.build_gemini_body("질문", "QUJD")
+        part = body["contents"][0]["parts"][0]["inlineData"]
+        self.assertEqual((part["mimeType"], part["data"]), ("image/png", "QUJD"))
+        conf = body["generationConfig"]
+        self.assertEqual(conf["responseMimeType"], "application/json")
+        self.assertEqual(conf["responseSchema"]["required"], ["reason", "answer"])
+        self.assertEqual(ai.gemini_model_name("models/gemini-4-hydrogen"), "gemini-4-hydrogen")
+        self.assertEqual(ai.default_model(), "claude-sonnet-5-5")
+        self.assertEqual(ai.default_model("gemini"), "gemini-3.5-flash-lite")
+
+        _GeminiHandler.reply = (200, {"candidates": [{"content": {"parts": [
+            {"text": '{"reason": "영상 장면", "answer": "none"}'}]}}]})
+        self.assertEqual(ai.solve(quiz_frame(), "k", "", ["1", "2"], provider="gemini"),
+                         ("none", "영상 장면"))
+        self.assertEqual(_GeminiHandler.seen["path"],
+                         "/v1beta/models/gemini-3.5-flash-lite:generateContent")   # 빈 모델 → 기본값
+
+    def test_error_messages_mask_key_and_explain(self):
+        secret = "AIza-secret-key-123456"
+        _GeminiHandler.reply = (400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                                          "message": f"API key not valid: {secret}"}})
+        with self.assertRaises(RuntimeError) as ctx:
+            ai.solve(quiz_frame(True), secret, "m", ["1"], provider="gemini")
+        msg = str(ctx.exception)
+        self.assertIn("API 키", msg)
+        self.assertNotIn(secret, msg)
+        self.assertIn("***", msg)
+
+        _GeminiHandler.reply = (429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+        with self.assertRaises(RuntimeError) as ctx:
+            ai.solve(quiz_frame(True), "k-123456", "m", ["1"], provider="gemini")
+        self.assertIn("한도", str(ctx.exception))
+
+        _GeminiHandler.reply = (200, {"promptFeedback": {"blockReason": "SAFETY"}})
+        with self.assertRaises(RuntimeError) as ctx:
+            ai.solve(quiz_frame(True), "k-123456", "m", ["1"], provider="gemini")
+        self.assertIn("비어 있", str(ctx.exception))
+        self.assertIn("SAFETY", str(ctx.exception))
+
+    def test_provider_dispatch_and_key_lookup(self):
+        with self.assertRaises(ValueError):
+            ai.solve(quiz_frame(True), "k", "m", ["1"], provider="openai")
+        self.assertEqual(ai.mask_secret("키 sk-abcdef-123456 오류", "sk-abcdef-123456"), "키 *** 오류")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(ai.api_key_for("gemini", "  "), "")
+            self.assertEqual(ai.api_key_for("gemini", " typed "), "typed")
+        with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": "goog-env"}, clear=True):
+            self.assertEqual(ai.api_key_for("gemini", ""), "goog-env")
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g-env", "ANTHROPIC_API_KEY": "a-env"}, clear=True):
+            self.assertEqual(ai.api_key_for("gemini", ""), "g-env")
+            self.assertEqual(ai.api_key_for("claude", ""), "a-env")
+            self.assertEqual(ai.env_key_names("claude"), ("ANTHROPIC_API_KEY",))
+            self.assertEqual(ai.env_key_names("gemini")[0], "GEMINI_API_KEY")
+
+
 class QuizConfigTests(unittest.TestCase):
     def test_roundtrip_and_bad_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -775,6 +890,9 @@ class QuizConfigTests(unittest.TestCase):
             cfg.quiz.points["3"] = [5, 6]
             cfg.quiz.points["submit"] = [7, 8]
             cfg.quiz.api_key = "sk-x"
+            cfg.quiz.ai_provider = "gemini"
+            cfg.quiz.gemini_api_key = "AIza-x"
+            cfg.quiz.gemini_model = "gemini-4-hydrogen"
             cfg.quiz.next_wait = 5
             cfg.save(path)
             back = Config.load(path)
@@ -787,6 +905,8 @@ class QuizConfigTests(unittest.TestCase):
             self.assertEqual((back.quiz.points["3"], back.quiz.points["submit"], back.quiz.points["1"]),
                              ([5, 6], [7, 8], None))
             self.assertEqual((back.quiz.api_key, back.quiz.next_wait), ("sk-x", 5.0))
+            self.assertEqual((back.quiz.ai_provider, back.quiz.gemini_api_key, back.quiz.gemini_model),
+                             ("gemini", "AIza-x", "gemini-4-hydrogen"))
             self.assertFalse(hasattr(back.quiz, "cooldown_seconds"))
 
             path.write_text(json.dumps({"quiz": {"enabled": "yes", "region": [1, 2], "points": {"1": [1], "2": "x"},
@@ -801,6 +921,52 @@ class QuizConfigTests(unittest.TestCase):
             self.assertIsNone(bad.quiz.region)
             self.assertTrue(all(v is None for v in bad.quiz.points.values()))
             self.assertEqual(bad.quiz.model, "claude-sonnet-5-5")
+            self.assertEqual(bad.quiz.ai_provider, "claude")              # 없거나 깨지면 기본: Claude
+            self.assertEqual(bad.quiz.gemini_model, "gemini-3.5-flash-lite")
+            self.assertEqual(bad.quiz.gemini_api_key, "")
+            path.write_text(json.dumps({"quiz": {"ai_provider": "openai"}}), encoding="utf-8")
+            self.assertEqual(Config.load(path).quiz.ai_provider, "claude")
+            path.write_text(json.dumps({"quiz": {"ai_provider": " GEMINI ", "gemini_api_key": 5}}),
+                            encoding="utf-8")
+            loaded = Config.load(path)
+            self.assertEqual(loaded.quiz.ai_provider, "gemini")
+            self.assertEqual(loaded.quiz.gemini_api_key, "")
+
+    def test_build_quiz_with_gemini_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp)
+            cfg = Config()
+            cfg.quiz.enabled = True
+            cfg.quiz.points["2"] = [1, 1]
+            cfg.quiz.region = [5, 6, 300, 200]
+            cfg.quiz.ai_provider = "gemini"
+            cfg.quiz.gemini_api_key = "AIza-saved"
+            cfg.quiz.gemini_model = "gemini-4-hydrogen"
+            old = {k: os.environ.pop(k, None) for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
+            try:
+                cfg.quiz.gemini_api_key = ""
+                problem = build_quiz(cfg, images)[1]
+                self.assertIn("Gemini API 키", problem)
+                self.assertIn("GEMINI_API_KEY", problem)
+                os.environ["GEMINI_API_KEY"] = "g-env"
+                plan, problem = build_quiz(cfg, images)
+                self.assertEqual(problem, "")
+                with mock.patch.object(ai, "solve", return_value=("2", "근거")) as solve_mock:
+                    self.assertEqual(plan.solver(np.zeros((10, 10, 3), np.uint8)), ("2", "근거"))
+                args, kwargs = solve_mock.call_args
+                self.assertEqual(args[1:3], ("g-env", "gemini-4-hydrogen"))
+                self.assertEqual(kwargs.get("provider"), "gemini")
+
+                cfg.quiz.gemini_api_key = "AIza-saved"          # 입력한 키가 환경변수보다 우선
+                plan = build_quiz(cfg, images)[0]
+                with mock.patch.object(ai, "solve", return_value=("2", "근거")) as solve_mock:
+                    plan.solver(np.zeros((10, 10, 3), np.uint8))
+                self.assertEqual(solve_mock.call_args.args[1:3], ("AIza-saved", "gemini-4-hydrogen"))
+            finally:
+                os.environ.pop("GEMINI_API_KEY", None)
+                for k, v in old.items():
+                    if v is not None:
+                        os.environ[k] = v
 
     def test_old_next_and_result_images_are_converted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -829,6 +995,10 @@ class QuizConfigTests(unittest.TestCase):
                 self.assertEqual(problem, "")
                 self.assertEqual((plan.points, plan.region, plan.after_templates, plan.start_template),
                                  ({"2": (1, 1)}, region, [], None))
+                with mock.patch.object(ai, "solve", return_value=("2", "근거")) as solve_mock:
+                    plan.solver(np.zeros((10, 10, 3), np.uint8))
+                self.assertEqual(solve_mock.call_args.args[1:3], ("sk-env", "claude-sonnet-5-5"))
+                self.assertEqual(solve_mock.call_args.kwargs.get("provider"), "claude")
 
                 cfg.quiz.region = [5, 6, 300, 200]                                # 직접 지정한 영역
                 self.assertEqual(build_quiz(cfg, images)[0].region, (5, 6, 300, 200))
@@ -900,8 +1070,8 @@ class DefaultsTests(unittest.TestCase):
     def test_default_settings(self):
         s = Settings()
         self.assertEqual((s.freeze_seconds, s.interval, s.motion_percent, s.idle_wait, s.retry_seconds, s.threshold),
-                         (10.0, 5.0, 0.5, 1.0, 15.0, 0.85))
-        self.assertEqual(s.stuck_seconds, 60.0)
+                         (5.0, 1.0, 0.5, 1.0, 15.0, 0.85))
+        self.assertEqual(s.stuck_seconds, 10.0)
         self.assertEqual((s.use_images, s.loop, s.restore_cursor, s.minimize_on_start, s.restore_window),
                          (True, False, True, False, True))
 
