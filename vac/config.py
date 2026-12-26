@@ -10,6 +10,8 @@ from pathlib import Path
 APP_NAME = "VideoAutoClick"
 STEP_COUNT = 3
 QUIZ_KEYS = ["1", "2", "3", "4", "5", "O", "X", "submit"]  # 보기 번호 / OX / 제출 버튼
+AI_PROVIDERS = ("claude", "gemini")      # AI 문제 풀기 제공자 (기본: claude)
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def _app_dir() -> Path:
@@ -45,12 +47,12 @@ class Step:
 
 @dataclass
 class Settings:
-    freeze_seconds: float = 10.0    # 이 시간 동안 변화가 없으면 '정지'
-    interval: float = 5.0           # 화면 비교 주기 (기본 5초)
+    freeze_seconds: float = 5.0     # 이 시간 동안 변화가 없으면 '정지'
+    interval: float = 1.0           # 화면 비교 주기 (기본 1초)
     motion_percent: float = 0.5     # 바뀐 픽셀 비율(%)이 이 값 이상이면 '움직임'
     idle_wait: float = 1.0          # 사용자가 마우스/키보드를 쓰는 중이면 클릭 보류
     retry_seconds: float = 15.0     # 클릭 후 이 시간 동안 안 움직이면 재시도 (0=끔)
-    stuck_seconds: float = 60.0     # 영상 화면이 이 시간(초) 동안 전혀 안 바뀌면 자동 중지 (0=끔)
+    stuck_seconds: float = 10.0     # 영상 화면이 이 시간(초) 동안 전혀 안 바뀌면 자동 중지 (0=끔)
     threshold: float = 0.85         # 이미지 일치도
     use_images: bool = True         # 이미지가 화면에 보일 때만 클릭
     loop: bool = False              # 마지막 단계 후 1번부터 반복
@@ -84,7 +86,7 @@ def _valid_point(pt) -> bool:
 
 @dataclass
 class Quiz:
-    """문제 영역이 바뀌어 멈추면 AI(Claude)가 문제인지 판단해 풀고 정답 위치를 클릭하는 기능.
+    """문제 영역이 바뀌어 멈추면 AI(Claude 또는 Gemini)가 문제인지 판단해 풀고 정답 위치를 클릭하는 기능.
     region/points는 대상 창이 있으면 창 기준, 없으면 화면 기준 좌표입니다."""
     enabled: bool = False
     use_window: bool = True                 # 대상 창이 지정돼 있으면 창 전체를 문제 영역으로 사용
@@ -94,8 +96,11 @@ class Quiz:
     start_visible_only: bool = True         # 시작 이미지가 사라지면 AI 문제 확인을 멈춤 (끄면 시작 후 일정 시간 계속 확인)
     after_images: list[str] = field(default_factory=list)   # 정답 후 순서대로 누를 버튼 이미지들 ('' = 아직 캡처 안 한 칸)
     points: dict[str, list[int] | None] = field(default_factory=lambda: {k: None for k in QUIZ_KEYS})
-    model: str = "claude-sonnet-5-5"
-    api_key: str = ""                       # 비워 두면 환경변수 ANTHROPIC_API_KEY 사용
+    ai_provider: str = "claude"             # "claude" | "gemini"
+    model: str = "claude-sonnet-5-5"         # Claude 모델
+    api_key: str = ""                       # Claude API 키 (비워 두면 환경변수 ANTHROPIC_API_KEY 사용)
+    gemini_model: str = DEFAULT_GEMINI_MODEL # Gemini 모델
+    gemini_api_key: str = ""                # Gemini API 키 (비워 두면 환경변수 GEMINI_API_KEY / GOOGLE_API_KEY 사용)
     submit_delay: float = 1.0               # 정답 클릭 후 다음/제출 버튼을 찾기까지 대기(초)
     next_wait: float = 10.0                 # 정답 후 버튼 이미지가 나타나길 기다리는 최대 시간(초)
 
@@ -181,7 +186,10 @@ class Config:
                 q.after_images = [qraw[k] for k in ("next_image", "result_image")
                                   if isinstance(qraw.get(k), str) and qraw[k]]
             q.use_window = _coerce(q.use_window, qraw.get("use_window"))
-            for name in ("start_image", "model", "api_key"):
+            provider = qraw.get("ai_provider")
+            if isinstance(provider, str) and provider.strip().lower() in AI_PROVIDERS:
+                q.ai_provider = provider.strip().lower()
+            for name in ("start_image", "model", "api_key", "gemini_model", "gemini_api_key"):
                 if isinstance(qraw.get(name), str):
                     setattr(q, name, qraw[name])
             if _valid_region(qraw.get("region")):

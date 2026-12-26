@@ -114,8 +114,13 @@ class App:
         self.b_start_visible = tk.BooleanVar()
         self.quiz_start_label = None
         self.quiz_after_container = None
+        self.v_provider = tk.StringVar(value="claude")
         self.v_api_key = tk.StringVar()
         self.v_model = tk.StringVar()
+        self.v_gemini_key = tk.StringVar()
+        self.v_gemini_model = tk.StringVar()
+        self.ai_hint_text = tk.StringVar()
+        self.ai_provider_frames: dict[str, ttk.Frame] = {}
         self.quiz_region_text = tk.StringVar()
         self.quiz_point_vars = {k: tk.StringVar() for k in QUIZ_KEYS}
 
@@ -513,7 +518,7 @@ class App:
         box = self.settings_box
         rows = [
             ("정지 판단 시간(초)", "freeze", "이 시간 동안 변화가 없으면 정지"),
-            ("화면 확인 간격(초)", "interval", "기본 5초 (0.1~5초)"),
+            ("화면 확인 간격(초)", "interval", "기본 1초 (0.1~5초)"),
             ("움직임 기준(%)", "motion", "바뀐 화면 비율이 이 값 이상이면 움직임 (낮을수록 민감)"),
             ("사용자 입력 대기(초)", "idle", "내가 마우스/키보드를 쓰는 중이면 클릭 보류"),
             ("클릭 후 재시도(초)", "retry", "이 시간 안에 안 움직이면 재클릭 (0=끔, 최대 3회)"),
@@ -577,8 +582,12 @@ class App:
         self.b_quiz_window.set(q.use_window)
         self.b_start_click.set(q.start_click)
         self.b_start_visible.set(q.start_visible_only)
+        self.v_provider.set(q.ai_provider if q.ai_provider in ai.PROVIDERS else "claude")
         self.v_api_key.set(q.api_key)
-        self.v_model.set(q.model)
+        self.v_model.set(q.model or ai.DEFAULT_MODEL)
+        self.v_gemini_key.set(q.gemini_api_key)
+        self.v_gemini_model.set(q.gemini_model or ai.GEMINI_DEFAULT_MODEL)
+        self._on_provider_change()
 
     @staticmethod
     def _num(var, name, lo, hi):
@@ -615,8 +624,12 @@ class App:
         qz = self.cfg.quiz
         qz.enabled = self.b_quiz.get()
         qz.use_window = self.b_quiz_window.get()
+        provider = self.v_provider.get()
+        qz.ai_provider = provider if provider in ai.PROVIDERS else "claude"
         qz.api_key = self.v_api_key.get().strip()
         qz.model = self.v_model.get().strip() or ai.DEFAULT_MODEL
+        qz.gemini_api_key = self.v_gemini_key.get().strip()
+        qz.gemini_model = self.v_gemini_model.get().strip() or ai.GEMINI_DEFAULT_MODEL
         qz.start_click = self.b_start_click.get()
         qz.start_visible_only = self.b_start_visible.get()
         return True
@@ -930,17 +943,49 @@ class App:
 
         box5 = ttk.LabelFrame(body, text="⑤ AI 설정", padding=8)
         box5.pack(fill="x", pady=(8, 0))
-        ttk.Label(box5, text="API 키").grid(row=0, column=0, sticky="w")
-        ttk.Entry(box5, textvariable=self.v_api_key, show="*", width=34).grid(row=0, column=1, columnspan=2,
-                                                                              sticky="w", padx=6)
-        ttk.Label(box5, text="모델").grid(row=1, column=0, sticky="w")
-        ttk.Entry(box5, textvariable=self.v_model, width=22).grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        ttk.Button(box5, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
-        ttk.Label(box5, text="화면 감시·비교는 PC에서만 하므로 무료이고, AI를 호출할 때만 API 비용이 듭니다. "
-                             "API 키는 config.json에 저장되며 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
-                             "문제 영역 이미지는 AI 서버로 전송됩니다.",
-                  foreground="#666", wraplength=380, justify="left").grid(row=2, column=0, columnspan=3,
-                                                                         sticky="w", pady=(4, 0))
+        ttk.Label(box5, text="AI 제공자").grid(row=0, column=0, sticky="w")
+        prov_bar = ttk.Frame(box5)
+        prov_bar.grid(row=0, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Radiobutton(prov_bar, text="Claude (Anthropic)", value="claude",
+                        variable=self.v_provider, command=self._on_provider_change).pack(side="left")
+        ttk.Radiobutton(prov_bar, text="Gemini (Google · 무료 티어)", value="gemini",
+                        variable=self.v_provider, command=self._on_provider_change).pack(side="left", padx=(10, 0))
+        for provider in ai.PROVIDERS:
+            frame = ttk.Frame(box5)
+            frame.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+            self.ai_provider_frames[provider] = frame
+            key_var = self.v_gemini_key if provider == "gemini" else self.v_api_key
+            model_var = self.v_gemini_model if provider == "gemini" else self.v_model
+            ttk.Label(frame, text="API 키").grid(row=0, column=0, sticky="w")
+            ttk.Entry(frame, textvariable=key_var, show="*", width=34).grid(row=0, column=1, columnspan=2,
+                                                                             sticky="w", padx=6)
+            ttk.Label(frame, text="모델").grid(row=1, column=0, sticky="w")
+            ttk.Entry(frame, textvariable=model_var, width=24).grid(row=1, column=1, sticky="w", padx=6, pady=4)
+            ttk.Button(frame, text="AI 테스트", command=self.test_ai).grid(row=1, column=2, sticky="w")
+        ttk.Label(box5, textvariable=self.ai_hint_text, foreground="#666", wraplength=380,
+                  justify="left").grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+    AI_HINTS = {
+        "claude": ("화면 감시·비교는 PC에서만 하므로 무료이고, AI를 호출할 때만 API 비용이 듭니다. "
+                   "API 키는 config.json에 저장되며 비워 두면 환경변수 ANTHROPIC_API_KEY를 씁니다. "
+                   "모델 기본값은 claude-sonnet-5-5이며, 문제 영역 이미지는 Anthropic 서버로 전송됩니다."),
+        "gemini": ("Gemini API는 무료 티어가 있습니다(무료 한도 초과 시 과금). 무료 키는 Google AI Studio"
+                   "(aistudio.google.com/apikey)에서 발급하세요. API 키는 config.json에 저장되며 비워 두면 "
+                   "환경변수 GEMINI_API_KEY(GOOGLE_API_KEY)를 씁니다. 모델 기본값은 gemini-3.5-flash-lite이며, "
+                   "문제 영역 이미지는 Google 서버로 전송됩니다."),
+    }
+
+    def _on_provider_change(self):
+        """선택한 AI 제공자의 키·모델 입력칸만 보여주고 안내 문구를 바꿉니다."""
+        provider = self.v_provider.get()
+        if provider not in ai.PROVIDERS:
+            provider = "claude"
+        for name, frame in self.ai_provider_frames.items():
+            if name == provider:
+                frame.grid()
+            else:
+                frame.grid_remove()
+        self.ai_hint_text.set(self.AI_HINTS.get(provider, self.AI_HINTS["claude"]))
 
     def _on_quiz_toggle(self):
         """체크를 바꾸면 실행 중인 감시에도 바로 반영 (끄면 문제 찾기 중지)."""
@@ -1163,16 +1208,22 @@ class App:
         if rect is None:
             messagebox.showinfo("AI 테스트", "먼저 문제 영역을 지정하세요. (대상 창 지정 + '창 전체 사용', 또는 드래그)")
             return
-        key = self.v_api_key.get().strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        provider = self.v_provider.get()
+        if provider not in ai.PROVIDERS:
+            provider = "claude"
+        key_var = self.v_gemini_key if provider == "gemini" else self.v_api_key
+        model_var = self.v_gemini_model if provider == "gemini" else self.v_model
+        key = ai.api_key_for(provider, key_var.get())
         if not key:
-            messagebox.showinfo("AI 테스트", "API 키를 입력하세요. (또는 환경변수 ANTHROPIC_API_KEY)")
+            env_names = " / ".join(ai.env_key_names(provider))
+            messagebox.showinfo("AI 테스트", f"API 키를 입력하세요. (또는 환경변수 {env_names})")
             return
-        model = self.v_model.get().strip() or ai.DEFAULT_MODEL
+        model = model_var.get().strip() or ai.default_model(provider)
         allowed = [k for k in QUIZ_KEYS if k != "submit" and q.points.get(k)] or ["1", "2", "3", "4", "5", "O", "X"]
 
         def work(frame):
             try:
-                answer, reason = ai.solve(frame, key, model, allowed)
+                answer, reason = ai.solve(frame, key, model, allowed, provider=provider)
                 head = "AI 판단: 문제가 없는 화면입니다." if answer == "none" else f"AI 정답: {answer}"
                 self.ui_queue.put(("info", "AI 테스트", f"{head}\n\n근거: {reason}"))
             except Exception as exc:

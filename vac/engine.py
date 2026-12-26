@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import collections
-import os
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -90,11 +89,16 @@ def build_quiz(config: Config, images_dir: Path, region=None,
         if img is None:
             return None, problem
         after.append(img)
-    key = q.api_key.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    provider = q.ai_provider if q.ai_provider in ai.PROVIDERS else "claude"
+    saved_key = q.gemini_api_key if provider == "gemini" else q.api_key
+    key = ai.api_key_for(provider, saved_key)
     if not key:
-        return None, "AI 문제 풀기: API 키를 입력하세요. (또는 환경변수 ANTHROPIC_API_KEY)"
-    model = q.model.strip() or ai.DEFAULT_MODEL
-    return QuizPlan(rect, points, lambda frame: ai.solve(frame, key, model, allowed),
+        env_name = ai.env_key_names(provider)[0]
+        label = "Gemini " if provider == "gemini" else ""
+        return None, f"AI 문제 풀기: {label}API 키를 입력하세요. (또는 환경변수 {env_name})"
+    saved_model = q.gemini_model if provider == "gemini" else q.model
+    model = saved_model.strip() or ai.default_model(provider)
+    return QuizPlan(rect, points, lambda frame: ai.solve(frame, key, model, allowed, provider=provider),
                     after, start, q.start_click, q.start_visible_only, q.submit_delay, q.next_wait), ""
 
 
