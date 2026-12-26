@@ -7,11 +7,10 @@
 <img width="1024" height="596" alt="VideoAutoClick 메인 화면" src="https://github.com/user-attachments/assets/45314bef-d37e-4977-a7bb-bfcb49ca7465" />
 
 ## 📥 다운로드 및 설치 방법
-1. [VideoAutoClick-Setup-3.0.exe 다운로드](https://github.com/moonhouse-80san/free/raw/master/VideoAutoClick-Setup-3.0.exe) (약 75.5MB)
-   - 이 설치 파일은 2026-12-05에 다시 올라온 **V3.0 코드 빌드**입니다. V3.0.1 변경 사항은 들어 있지 않습니다.
-   - **V3.0.1로 쓰려면** 아래 'V3.0.1 적용 방법'처럼 `vac` 폴더 파일을 덮어쓰거나, master 소스에서 `build_exe.bat` → `installer/VideoAutoClick.iss` 순서로 직접 빌드하세요.
-   - 79MB 파일이라 릴리스 첨부로는 올릴 수 없어 `free` 저장소에 두었습니다. 릴리스 페이지: [V3.0.1 릴리스](https://github.com/moonhouse-80san/video_autoclick-installer/releases/tag/V3.0.1)
-2. 내려받은 `VideoAutoClick-Setup-3.0.exe`를 실행해 설치한 뒤 **VideoAutoClick**을 실행합니다.
+1. [VideoAutoClick-Setup-4.0.exe 다운로드](https://github.com/moonhouse-80san/free/raw/master/VideoAutoClick-Setup-4.0.exe) (약 75.6MB)
+   - 이 설치 파일은 2026-12-26에 빌드한 **V4.0**이며, V4.0 변경 사항(Gemini 선택 옵션·감시 기본값)이 모두 들어 있습니다.
+   - 소스 릴리스(변경 사항·적용 방법)는 [V4.0 릴리스](https://github.com/moonhouse-80san/video_autoclick-installer/releases/tag/V4.0)를 참고하세요. 이 릴리스의 Assets에도 같은 설치 파일이 첨부되어 있습니다.
+2. 내려받은 `VideoAutoClick-Setup-4.0.exe`를 실행해 설치한 뒤 **VideoAutoClick**을 실행합니다.
 3. 프로그램이 실행되면 아래 순서로 설정합니다.
    - **감시 영역**: 동영상이 재생되는 부분을 `영역 드래그로 지정`으로 잡습니다.
    - **단계별 이미지**: 한 차시가 끝나면 나타나는 버튼을 `이미지 캡처`로 등록합니다. (강의마다 끝 화면이 다를 수 있어 최대 3단계까지 등록할 수 있고, 1번이 있으면 2·3번은 건너뜁니다.)
@@ -47,7 +46,8 @@ V3.0 이후 달라진 점입니다.
 
 자세한 수정 내역은 [`수정내용.txt`](수정내용.txt), 사용법은 [`사용설명서.txt`](사용설명서.txt)를 보세요.
 
-## 🆕 Gemini API 선택 옵션 (확인 후 반영 예정)
+## 🆕 V4.0 변경 사항
+- **감시 설정 기본값 변경**: 정지 판단 5초 / 화면 확인 간격 1초 / 화면 정지 자동 중지 10초 (나머지 기본값은 그대로, 기존 `config.json`은 저장된 값 유지)
 - `[AI 문제 풀기]` → `⑤ AI 설정`에 **AI 제공자** 선택(Claude / Gemini)이 생겼습니다. 기본값은 기존과 같은 Claude입니다.
 - Gemini를 고르면 Gemini API 키와 모델을 따로 저장합니다(`gemini_api_key`, `gemini_model`). 무료 키는 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받습니다.
 - 기본 Gemini 모델은 `gemini-3.5-flash-lite`입니다. (무료 티어 있음. 2026-12-01부터 기존 `gemini-2.5-flash`는 이 모델로 자동 연결됩니다)

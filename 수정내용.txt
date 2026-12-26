@@ -40,7 +40,7 @@
 - tests/test_logic.py, 사용설명서.txt, 수정내용.txt
 - ※ 이미 저장된 설정에는 새 옵션이 기본값(켜짐)으로 적용됩니다.
 
-## Gemini API 선택 옵션 추가 (2026-12-26, 확인 대기 — 아직 GitHub 반영 전)
+## Gemini API 선택 옵션 추가 (2026-12-26, V4.0 반영)
 
 ### AI 제공자 선택 (Claude / Gemini)
 - [AI 문제 풀기] → ⑤ AI 설정에 'AI 제공자' 라디오 버튼 추가 (Claude / Gemini, 기본 Claude)
