@@ -1,4 +1,8 @@
-# 수정 사항 요약 (VideoAutoClick V 3.0.1)
+# 수정 사항 요약 (VideoAutoClick V4.0)
+
+## V4.0 변경 사항 (2026-12-26)
+- **AI 제공자 선택 옵션 추가**: `Claude (Anthropic)` / `Gemini (Google · 무료 티어, 기본 `gemini-3.5-flash-lite`)` 전환 지원.
+- **③ 감시 설정 기본값 변경**: 정지 판단 시간 `5초`, 화면 확인 간격 `1초`, 화면 정지 자동 중지 `10초` (움직임 기준 `0.5%`, 입력 대기 `1초`, 재시도 `15초`, 이미지 일치도 `0.85`, 체크박스: 이미지 보이면 바로 클릭 ON · 반복 OFF · 마우스 복귀 ON · 시작 시 최소화 OFF · 대상 창 복귀 ON).
 
 ## AI 문제 풀기 방식 변경 (V3.0.1)
 - 문제 영역: '영역 · 단계' 탭에서 지정한 대상 창 전체를 문제 영역으로 사용 (체크로 켜고 끔, 기본 켜짐).
@@ -35,3 +39,32 @@
 - vac/config.py, vac/engine.py, vac/gui.py
 - tests/test_logic.py, 사용설명서.txt, 수정내용.txt
 - ※ 이미 저장된 설정에는 새 옵션이 기본값(켜짐)으로 적용됩니다.
+
+## Gemini API 선택 옵션 추가 (2026-12-26, 확인 대기 — 아직 GitHub 반영 전)
+
+### AI 제공자 선택 (Claude / Gemini)
+- [AI 문제 풀기] → ⑤ AI 설정에 'AI 제공자' 라디오 버튼 추가 (Claude / Gemini, 기본 Claude)
+- 고른 제공자의 API 키·모델 입력칸만 보이고, 아래 안내 문구도 바뀜
+- [AI 테스트]는 지금 고른 제공자로 확인
+- 제공자별 설정을 따로 저장: Claude는 기존 quiz.api_key / quiz.model 그대로,
+  Gemini는 quiz.gemini_api_key / quiz.gemini_model (기본 모델 gemini-3.5-flash-lite)
+- quiz.ai_provider 추가 (기본 "claude"). 기존 config.json과 그대로 호환됨 (항목이 없으면 Claude)
+- Gemini 키를 비워 두면 환경변수 GEMINI_API_KEY, 없으면 GOOGLE_API_KEY 사용
+- Gemini 무료 키 발급: Google AI Studio (https://aistudio.google.com/apikey)
+
+### Gemini 호출 방식
+- Google Gemini REST API(v1beta generateContent)를 외부 SDK 없이 urllib.request로 직접 호출 (exe 용량·의존성 증가 없음)
+- 이미지(PNG base64 inlineData) + 프롬프트 → Claude와 같은 {"reason", "answer"} JSON 응답으로 파싱
+  (responseMimeType application/json + responseSchema, 코드 펜스 제거·답 정규화는 기존 함수 공유)
+- 키는 x-goog-api-key 헤더로 전송 (URL·로그에 남지 않음). 오류 메시지에 키가 섞이면 ***로 가림
+- 400(키 오류)/401/403/404/429(무료 한도) 상태별 안내 문구
+- 기본 모델 gemini-3.5-flash-lite: 2026-12-01부터 gemini-2.5-flash가 이 모델로 자동 연결되어 기본값으로 선택
+  (다른 무료 티어 모델 예: gemini-3.8-flash 더 정확, gemini-3.1-flash-lite 더 빠름 — 모델 칸에 직접 입력)
+- 같은 화면 1회 질문, 분당 6회 상한, 시작 이미지·정답 후 버튼 등 기존 보호 로직은 그대로 적용
+- 평가가 걸린 시험·과제 자동 풀이 주의 문구는 기존 그대로 유지
+
+### 적용 방법 (2026-12-26)
+기존 프로그램 폴더에 아래 파일을 덮어쓰세요. (나머지 파일은 그대로)
+- vac/ai.py, vac/config.py, vac/engine.py, vac/gui.py
+- tests/test_logic.py, README.md, 사용설명서.txt, 수정내용.txt
+- ※ 기존 config.json은 그대로 호환됩니다. Gemini로 바꾸려면 프로그램에서 제공자를 고르고 키를 넣은 뒤 저장하세요.
